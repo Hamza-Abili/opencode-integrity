@@ -70,6 +70,10 @@ export async function server(
 
   const log = (message: string): void => console.error(`[opencode-integrity] ${message}`);
 
+  if (options.mcpPolicy !== undefined) {
+    log("mcpPolicy is V2-only; V1 cannot remove an MCP server before it connects");
+  }
+
   if (!result.locked) {
     log(`no lockfile at ${options.lockfile}; static audit only (V1)`);
   } else if (!result.ok) {

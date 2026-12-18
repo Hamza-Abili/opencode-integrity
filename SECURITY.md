@@ -19,6 +19,20 @@ malicious.
   hook can force the dedicated `integrity_lock` action to `ask`; the
   user-invoked `/integrity lock` command asks for the same permission.
 - `warn` mode never blocks; `enforce` mode blocks **changed** assets only.
+- The optional `mcpPolicy` file is trusted user configuration, not project
+  configuration. The V2 adapter refuses a policy inside the workspace and
+  applies it regardless of `include`. A missing, unreadable or invalid policy
+  fails closed in `enforce` mode by removing every enabled MCP server before
+  connection; `warn` only logs. Project/global MCP configs containing an own
+  `__proto__` key (which OpenCode's JSONC parser applies as a prototype),
+  configs using `{file:...}`/`{env:...}` substitutions (which OpenCode expands
+  before parsing), or unreadable JSONC also fail closed: `mcp-policy` exits `1`
+  and V2 `enforce` removes all enabled servers. Malformed MCP entries and
+  inherited server fields are rejected rather than treated as unrestricted
+  local servers.
+  A V2 build without `ctx.mcp.transform` logs that the policy cannot be
+  applied. V1 cannot transform MCP config and logs that the policy is
+  unenforced there.
 - Runtime enforcement covers MCP tools and skills that the plugin can observe.
   A plugin that is already executing cannot be unloaded by a plugin hook.
 - V1 enforces static MCP configuration and skill drift, but cannot verify live
@@ -49,6 +63,12 @@ malice.
 - A tool can be malicious while its descriptor is clean.
 - `enforce` disables changed MCP servers and skills at load time; a changed
   plugin is reported but cannot be unloaded by a hook.
+- The MCP policy is a transport gate, not a sandbox. It matches remote
+  hostnames only (bare DNS names, not port, path, IPv6 literals, redirects or
+  OAuth authorization servers) and does not validate a server's behavior or
+  tool output. A local command allowlist matches the executable only; an entry
+  such as `node` covers every script that interpreter runs, and entries with
+  whitespace are rejected.
 - The lockfile is not signed. Protect the repository and review lockfile diffs.
 - Windows is not tested. Use WSL.
 

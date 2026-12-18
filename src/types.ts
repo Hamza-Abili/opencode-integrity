@@ -81,6 +81,7 @@ export interface Options {
   readonly include: readonly AssetKind[];
   readonly ignore: readonly string[];
   readonly includeGlobal: boolean;
+  readonly mcpPolicy?: string;
   readonly trace?: string;
 }
 

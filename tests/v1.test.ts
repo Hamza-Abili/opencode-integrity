@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { collectStaticAssets, mergeRuntimeTools } from "../src/audit.ts";
 import { createLockfile, writeLockfile } from "../src/lockfile.ts";
@@ -88,5 +88,19 @@ describe("V1 adapter", () => {
       { tool: "skill", sessionID: "s", callID: "c" },
       { args: { name: "demo" } }
     );
+  });
+
+  test("warns that mcpPolicy cannot be enforced on V1", async () => {
+    const { directory, home } = await fixture();
+    const logged: string[] = [];
+    const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map((arg) => String(arg)).join(" "));
+    });
+    try {
+      await server({ directory }, { mcpPolicy: join(home, "policy.json") }, { home });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(logged.join("\n")).toContain("mcpPolicy is V2-only");
   });
 });

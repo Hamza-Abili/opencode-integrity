@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.0
+
+- Add an optional trusted MCP transport policy for V2. Set `mcpPolicy` to a
+  JSON file outside the workspace; `ctx.mcp.transform` removes disallowed
+  remote hosts or local commands before the server can connect. A missing,
+  unreadable or invalid policy fails closed in `enforce` mode.
+- Add `mcp-policy` to the CLI: validate a policy file against the configured
+  project MCP servers and exit `1` when an enabled server is blocked. It
+  prints project config warnings and adds global MCP config with
+  `--include-global`.
+- MCP config normalization matches OpenCode's dialect semantics: native
+  `mcp.servers` entries disable only with `disabled: true`, legacy direct
+  entries only with `enabled: false`, native entries win duplicates, and
+  `servers`/`timeout` are containers only when they are not direct legacy
+  server configs. Static audits use the same normalized enablement. Server
+  maps use own-property definitions so names like `constructor` are preserved.
+- The policy fails closed on own `__proto__` keys under `mcp`, configs using
+  OpenCode `{file:...}`/`{env:...}` substitutions, and unreadable or invalid
+  project/global configs: `mcp-policy` blocks every server and exits `1`, and
+  the V2 runtime policy blocks all enabled servers. Malformed entries, missing
+  types/URLs/commands and inherited server fields are rejected instead of
+  falling back to unrestricted local servers.
+- The policy applies whenever `mcpPolicy` is set, even when `include` excludes
+  `mcp`; unknown server types and hosts outside `remoteHosts` are rejected.
+  Only the bare remote hostname is compared (not port, path or query).
+- The policy is deliberately separate from the lockfile: a workspace controls
+  its own lockfile, but it must not be able to grant itself a new MCP host or
+  command. `warn` mode reports would-be blocks; `enforce` removes them.
+- Document the limits: this is a transport gate, not a sandbox or a check of
+  server behavior, and broad basename entries such as `node` allow any script
+  that interpreter runs.
+
 ## 0.1.2
 
 - `policy --deny-unlisted` turns the generated statements into a real

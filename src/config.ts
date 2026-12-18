@@ -1,6 +1,7 @@
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDirectory, isInside, pathExists, readJsoncFile, realPath } from "./util.ts";
+import { mcpServerDisabled } from "./mcp-policy.ts";
+import { isDirectory, isInside, pathExists, readJsoncConfigFile, realPath } from "./util.ts";
 
 export interface PluginRef {
   readonly target: string;
@@ -10,15 +11,63 @@ export interface PluginRef {
   readonly configDir?: string;
 }
 
-export interface ProjectConfig {
+export interface McpConfigState {
+  readonly mcp: Record<string, unknown>;
+  readonly warnings: readonly string[];
+  /** Existing MCP config was unreadable or contains an own `__proto__` key. */
+  readonly unsafeMcp: boolean;
+}
+
+export interface ProjectConfig extends McpConfigState {
   readonly files: readonly string[];
   readonly plugins: readonly PluginRef[];
-  readonly mcp: Readonly<Record<string, unknown>>;
-  readonly warnings: readonly string[];
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Define an own data property without invoking Object.prototype.__proto__ setters. */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+/** Copy own entries safely so names such as `constructor` or `__proto__` cannot be dropped. */
+export function mergeMcpMaps(
+  ...sources: ReadonlyArray<Readonly<Record<string, unknown>> | undefined>
+): Record<string, unknown> {
+  const output: Record<string, unknown> = {};
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const [name, value] of Object.entries(source)) setOwn(output, name, value);
+  }
+  return output;
+}
+
+/** jsonc-parser assigns `obj["__proto__"] = value`, so such a key changes prototypes upstream. */
+function hasOwnProtoKey(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  const seen = new Set<object>();
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (Array.isArray(current)) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (const item of current) stack.push(item);
+      continue;
+    }
+    if (!isObject(current)) continue;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    if (Object.hasOwn(current, "__proto__")) return true;
+    for (const key of Object.keys(current)) stack.push(current[key]);
+  }
+  return false;
 }
 
 function pluginRef(value: unknown): PluginRef | undefined {
@@ -43,29 +92,106 @@ function configPaths(directory: string): string[] {
   ];
 }
 
-function mcpFromConfig(data: Record<string, unknown>): Record<string, unknown> {
+/** V1/V2 treat `mcp.servers` and `mcp.timeout` as containers unless the value is a server config. */
+function isDirectLegacyMcp(value: unknown): value is Record<string, unknown> {
+  if (!isObject(value) || !Object.hasOwn(value, "type")) return false;
+  return value.type === "local" || value.type === "remote";
+}
+
+/** Upstream omits legacy entries that only carry `enabled` and no `type`. */
+function isEnabledOnlyMcp(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    !Object.hasOwn(value, "type") &&
+    Object.hasOwn(value, "enabled") &&
+    typeof value.enabled === "boolean"
+  );
+}
+
+/**
+ * Normalize one server entry to the V2 shape (`disabled` only), applying the
+ * dialect's own flag semantics so a stray field cannot flip enablement.
+ */
+function normalizeMcpServer(
+  config: Record<string, unknown>,
+  dialect: "v1" | "v2"
+): Record<string, unknown> {
   const output: Record<string, unknown> = {};
-  if (!isObject(data.mcp)) return output;
-  if (isObject(data.mcp.servers)) Object.assign(output, data.mcp.servers);
-  for (const [name, value] of Object.entries(data.mcp)) {
-    if (name === "servers" || name === "timeout") continue;
-    if (isObject(value)) output[name] = value;
+  for (const [key, value] of Object.entries(config)) {
+    if (key === "__proto__" || key === "enabled" || key === "disabled") continue;
+    setOwn(output, key, value);
   }
+  if (mcpServerDisabled(config, dialect)) setOwn(output, "disabled", true);
   return output;
 }
 
-/** Global MCP servers, only used when `includeGlobal` is enabled. */
-export async function loadGlobalMcp(home: string): Promise<Record<string, unknown>> {
-  const output: Record<string, unknown> = {};
+interface ExtractedMcp {
+  readonly mcp: Record<string, unknown>;
+  readonly problems: readonly string[];
+}
+
+function mcpFromConfig(data: Record<string, unknown>): ExtractedMcp {
+  if (!isObject(data.mcp)) return { mcp: {}, problems: [] };
+  const problems: string[] = [];
+  if (hasOwnProtoKey(data.mcp)) problems.push('MCP configuration contains an own "__proto__" key');
+  const legacy: Record<string, unknown> = {};
+  const native: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(data.mcp)) {
+    if (name === "servers" && !isDirectLegacyMcp(value)) {
+      if (isObject(value)) {
+        for (const [serverName, server] of Object.entries(value)) {
+          setOwn(native, serverName, isObject(server) ? normalizeMcpServer(server, "v2") : server);
+        }
+      } else {
+        problems.push("MCP servers container is not an object");
+      }
+      continue;
+    }
+    if (name === "timeout" && !isDirectLegacyMcp(value)) continue;
+    if (isEnabledOnlyMcp(value)) continue;
+    setOwn(legacy, name, isObject(value) ? normalizeMcpServer(value, "v1") : value);
+  }
+  // Native `mcp.servers` entries take precedence over legacy entries on conflict.
+  return { mcp: mergeMcpMaps(legacy, native), problems };
+}
+
+/** Global MCP servers and safety warnings; callers merge maps explicitly. */
+export async function loadGlobalMcpConfig(home: string): Promise<McpConfigState> {
+  const mcp: Record<string, unknown> = {};
+  const warnings: string[] = [];
+  let unsafeMcp = false;
   for (const path of [
     join(home, ".config", "opencode", "opencode.json"),
     join(home, ".config", "opencode", "opencode.jsonc"),
   ]) {
     if (!(await pathExists(path))) continue;
-    const data = await readJsoncFile(path);
-    if (isObject(data)) Object.assign(output, mcpFromConfig(data));
+    const file = await readJsoncConfigFile(path);
+    const data = file.data;
+    if (!isObject(data)) {
+      warnings.push(`${path}: unreadable or invalid JSONC`);
+      unsafeMcp = true;
+      continue;
+    }
+    if (file.hasSubstitutions) {
+      warnings.push(
+        `${path}: config uses {file:...} or {env:...} substitutions; MCP policy fails closed`
+      );
+      unsafeMcp = true;
+      continue;
+    }
+    const extracted = mcpFromConfig(data);
+    if (extracted.problems.length > 0) {
+      unsafeMcp = true;
+      for (const problem of extracted.problems) warnings.push(`${path}: ${problem}`);
+    }
+    for (const [name, value] of Object.entries(extracted.mcp)) setOwn(mcp, name, value);
   }
-  return output;
+  return { mcp, warnings, unsafeMcp };
+}
+
+/** Global MCP servers, only used when `includeGlobal` is enabled. */
+export async function loadGlobalMcp(home: string): Promise<Record<string, unknown>> {
+  return (await loadGlobalMcpConfig(home)).mcp;
 }
 
 /** Read the project-scoped OpenCode configuration. Global config is intentionally excluded. */
@@ -74,12 +200,15 @@ export async function loadProjectConfig(directory: string): Promise<ProjectConfi
   const plugins: PluginRef[] = [];
   const mcp: Record<string, unknown> = {};
   const warnings: string[] = [];
+  let unsafeMcp = false;
 
   for (const path of configPaths(directory)) {
     if (!(await pathExists(path))) continue;
-    const data = await readJsoncFile(path);
+    const file = await readJsoncConfigFile(path);
+    const data = file.data;
     if (!isObject(data)) {
       warnings.push(`${path}: unreadable or invalid JSONC`);
+      unsafeMcp = true;
       continue;
     }
     files.push(path);
@@ -91,7 +220,19 @@ export async function loadProjectConfig(directory: string): Promise<ProjectConfi
       const ref = pluginRef(value);
       if (ref !== undefined) plugins.push({ ...ref, configDir: dirname(path) });
     }
-    Object.assign(mcp, mcpFromConfig(data));
+    if (file.hasSubstitutions) {
+      warnings.push(
+        `${path}: config uses {file:...} or {env:...} substitutions; MCP policy fails closed`
+      );
+      unsafeMcp = true;
+      continue;
+    }
+    const extracted = mcpFromConfig(data);
+    if (extracted.problems.length > 0) {
+      unsafeMcp = true;
+      for (const problem of extracted.problems) warnings.push(`${path}: ${problem}`);
+    }
+    for (const [name, value] of Object.entries(extracted.mcp)) setOwn(mcp, name, value);
   }
 
   // V2 loads direct plugin files/directories under .opencode/plugins.
@@ -113,7 +254,7 @@ export async function loadProjectConfig(directory: string): Promise<ProjectConfi
     }
   }
 
-  return { files, plugins: dedupe(plugins), mcp, warnings };
+  return { files, plugins: dedupe(plugins), mcp, warnings, unsafeMcp };
 }
 
 /** Absolute path for a local plugin, or undefined for a package target. */

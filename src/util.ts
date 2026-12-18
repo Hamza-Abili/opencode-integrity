@@ -300,14 +300,25 @@ export function parseJsonc(text: string): unknown {
   return JSON.parse(cleaned);
 }
 
-export async function readJsoncFile(path: string): Promise<unknown> {
+export interface JsoncConfigRead {
+  readonly data: unknown;
+  /** Raw config contains OpenCode `{file:...}` or `{env:...}` substitutions. */
+  readonly hasSubstitutions: boolean;
+}
+
+export async function readJsoncConfigFile(path: string): Promise<JsoncConfigRead> {
   const text = await readTextFile(path);
-  if (text === undefined) return undefined;
+  if (text === undefined) return { data: undefined, hasSubstitutions: false };
+  const hasSubstitutions = /\{(?:file|env):[^}]+\}/.test(text);
   try {
-    return parseJsonc(text);
+    return { data: parseJsonc(text), hasSubstitutions };
   } catch {
-    return undefined;
+    return { data: undefined, hasSubstitutions };
   }
+}
+
+export async function readJsoncFile(path: string): Promise<unknown> {
+  return (await readJsoncConfigFile(path)).data;
 }
 
 export function globMatch(pattern: string, value: string): boolean {

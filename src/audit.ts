@@ -1,5 +1,11 @@
 import { mcpConfigAsset, pluginAsset, scanSkills } from "./assets.ts";
-import { loadGlobalMcp, loadProjectConfig, localPluginTarget, pluginAssetKey } from "./config.ts";
+import {
+  loadGlobalMcpConfig,
+  loadProjectConfig,
+  localPluginTarget,
+  mergeMcpMaps,
+  pluginAssetKey,
+} from "./config.ts";
 import { audit, formatDrift, severityCounts } from "./lockfile.ts";
 import type { AssetKind, Assets, AuditResult, DriftEntry, Lockfile, Options } from "./types.ts";
 import { ignored, realPath } from "./util.ts";
@@ -34,10 +40,12 @@ export async function collectStaticAssets(
     if (result.warning !== undefined) warnings.push(result.warning);
   }
   const mcp: Record<string, Assets["mcp"][string]> = {};
-  const mcpConfig =
-    options?.includeGlobal === true
-      ? { ...(await loadGlobalMcp(home)), ...config.mcp }
-      : config.mcp;
+  let mcpConfig = config.mcp;
+  if (options?.includeGlobal === true) {
+    const globalConfig = await loadGlobalMcpConfig(home);
+    warnings.push(...globalConfig.warnings);
+    mcpConfig = mergeMcpMaps(globalConfig.mcp, config.mcp);
+  }
   for (const [name, value] of Object.entries(mcpConfig)) {
     const asset = mcpConfigAsset(name, value);
     if (asset !== undefined) mcp[name] = asset;

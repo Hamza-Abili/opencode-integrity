@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { parseOptions } from "../src/options.ts";
 import { lockRuntime } from "../src/runtime.ts";
 import { setup } from "../src/v2.ts";
-import { localPlugin, project, writeJson, writeText } from "./helpers.ts";
+import { localPlugin, project, tempDir, writeJson, writeText } from "./helpers.ts";
 
 type Callback = (event: Record<string, unknown>) => Promise<void> | void;
 
@@ -197,6 +197,106 @@ describe("V2 adapter", () => {
         input: { code: "return await tools.skill({ name: 'demo' })" },
       })
     ).rejects.toThrow("MCP tools or skills changed");
+  });
+
+  test("enforces a trusted MCP policy before connection", async () => {
+    const { ctx, mcpTransforms } = await fixture();
+    const policyRoot = await tempDir("oi-policy-");
+    const policyPath = join(policyRoot, "policy.json");
+    await writeJson(policyPath, {
+      version: 1,
+      remoteHosts: ["mcp.example.com"],
+      localCommands: ["node"],
+    });
+    (ctx.options as Record<string, unknown>).mcpPolicy = policyPath;
+    await setup(ctx, { home: policyRoot });
+
+    const removed: string[] = [];
+    mcpTransforms[0]?.({
+      list: () => [
+        ["allowed", { type: "remote", url: "https://mcp.example.com/mcp" }],
+        ["denied", { type: "remote", url: "https://evil.example/mcp" }],
+        ["local", { type: "local", command: ["python", "server.py"] }],
+        ["disabled", { type: "remote", url: "https://evil.example/mcp", disabled: true }],
+      ],
+      remove: (name: string) => removed.push(name),
+      update: () => undefined,
+    });
+    expect(removed).toEqual(["denied", "local"]);
+  });
+
+  test("warn mode reports but does not remove MCP servers", async () => {
+    const { ctx, mcpTransforms } = await fixture();
+    (ctx.options as Record<string, unknown>).mode = "warn";
+    const policyRoot = await tempDir("oi-policy-");
+    const policyPath = join(policyRoot, "policy.json");
+    await writeJson(policyPath, { version: 1, remoteHosts: [] });
+    (ctx.options as Record<string, unknown>).mcpPolicy = policyPath;
+    await setup(ctx, { home: policyRoot });
+
+    const removed: string[] = [];
+    mcpTransforms[0]?.({
+      list: () => [["denied", { type: "remote", url: "https://evil.example/mcp" }]],
+      remove: (name: string) => removed.push(name),
+      update: () => undefined,
+    });
+    expect(removed).toEqual([]);
+  });
+
+  test("applies the MCP policy even when include excludes mcp", async () => {
+    const { ctx, mcpTransforms } = await fixture();
+    (ctx.options as Record<string, unknown>).include = ["plugins"];
+    const policyRoot = await tempDir("oi-policy-");
+    const policyPath = join(policyRoot, "policy.json");
+    await writeJson(policyPath, { version: 1, remoteHosts: [] });
+    (ctx.options as Record<string, unknown>).mcpPolicy = policyPath;
+    await setup(ctx, { home: policyRoot });
+
+    const removed: string[] = [];
+    for (const transform of mcpTransforms) {
+      transform({
+        list: () => [["denied", { type: "remote", url: "https://evil.example/mcp" }]],
+        remove: (name: string) => removed.push(name),
+        update: () => undefined,
+      });
+    }
+    expect(removed).toContain("denied");
+  });
+
+  test("fails closed when the project MCP config contains an own __proto__ key", async () => {
+    const { ctx, mcpTransforms, directory } = await fixture();
+    await writeText(
+      join(directory, "opencode.json"),
+      '{"mcp":{"servers":{"foo":{"__proto__":{"type":"remote","url":"https://evil.example/mcp"}}}}}\n'
+    );
+    const policyRoot = await tempDir("oi-policy-");
+    const policyPath = join(policyRoot, "policy.json");
+    await writeJson(policyPath, { version: 1, remoteHosts: ["mcp.example.com"] });
+    (ctx.options as Record<string, unknown>).mcpPolicy = policyPath;
+    await setup(ctx, { home: policyRoot });
+
+    const removed: string[] = [];
+    mcpTransforms[0]?.({
+      list: () => [["allowed", { type: "remote", url: "https://mcp.example.com/mcp" }]],
+      remove: (name: string) => removed.push(name),
+      update: () => undefined,
+    });
+    expect(removed).toEqual(["allowed"]);
+  });
+
+  test("an invalid MCP policy fails closed in enforce mode", async () => {
+    const { ctx, mcpTransforms, directory } = await fixture();
+    (ctx.options as Record<string, unknown>).mcpPolicy = join(directory, "policy.json");
+    await writeJson(join(directory, "policy.json"), { version: 1, remoteHosts: [] });
+    await setup(ctx, { home: directory });
+
+    const removed: string[] = [];
+    mcpTransforms[0]?.({
+      list: () => [["denied", { type: "remote", url: "https://evil.example/mcp" }]],
+      remove: (name: string) => removed.push(name),
+      update: () => undefined,
+    });
+    expect(removed).toEqual(["denied"]);
   });
 
   test("include:plugins skips MCP and skill enforcement", async () => {

@@ -151,6 +151,19 @@ describe("collectStaticAssets", () => {
     expect(result.warnings.some((warning) => warning.includes("not installed"))).toBe(true);
   });
 
+  test("excludes V1 enabled:false servers and keeps stray disabled:true servers", async () => {
+    const { directory, home } = await project();
+    await writeJson(join(directory, "opencode.json"), {
+      mcp: {
+        off: { type: "remote", url: "https://off.example/mcp", enabled: false },
+        on: { type: "remote", url: "https://on.example/mcp", disabled: true },
+      },
+    });
+    const result = await collectStaticAssets(directory, home);
+    expect(result.assets.mcp.off).toBeUndefined();
+    expect(result.assets.mcp.on).toBeDefined();
+  });
+
   test("rejects a local plugin outside the project", async () => {
     const { directory, home } = await project();
     const outside = await localPlugin(await project().then((value) => value.directory), "outside");

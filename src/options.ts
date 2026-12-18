@@ -44,12 +44,17 @@ export function parseOptions(raw: unknown, directory: string, home = homedir()):
     typeof input.trace === "string" && input.trace.trim().length > 0
       ? expandPath(input.trace, directory, home)
       : undefined;
+  const mcpPolicy =
+    typeof input.mcpPolicy === "string" && input.mcpPolicy.trim().length > 0
+      ? expandPath(input.mcpPolicy, directory, home)
+      : undefined;
   return {
     lockfile,
     mode: input.mode === "enforce" ? "enforce" : "warn",
     include: include.length > 0 ? include : DEFAULTS.include,
     ignore: stringArray(input.ignore),
     includeGlobal: input.includeGlobal === true,
+    mcpPolicy,
     trace,
   };
 }

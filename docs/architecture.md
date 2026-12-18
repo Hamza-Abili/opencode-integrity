@@ -24,8 +24,11 @@ captured by the V2 adapter and written by `/integrity lock` or the
   `.opencode/plugins/`. A package is resolved from `node_modules` or the
   nearest `package.json` above its entry; its package.json and files are
   hashed.
-- **MCP**: V2 `mcp.servers` and legacy direct `mcp.<name>` entries. Secret
-  values are replaced before hashing; key names are kept.
+- **MCP**: V2 `mcp.servers` and legacy direct `mcp.<name>` entries normalized
+  with OpenCode's dialect enablement rules. Secret values are replaced before
+  hashing; key names are kept. Own `__proto__` keys, `{file:...}`/`{env:...}`
+  substitutions and unreadable configs are flagged unsafe so policy checks
+  fail closed.
 - **Skills**: `.opencode/skills/**/SKILL.md` under the project.
 
 ## Runtime assets
@@ -47,6 +50,10 @@ skill bodies or environment values. Runtime tool hashes are preserved by a CLI
 
 `warn` injects a report. `enforce`:
 
+0. With `mcpPolicy` set, removes MCP servers whose remote host or local
+   command is not allowlisted before they connect (V2; fail-closed on a
+   missing/invalid policy or unsafe MCP configuration). This is independent
+   of `include`.
 1. Disables MCP servers whose configuration is new or changed (before use).
 2. Removes changed known skills from the advertised set.
 3. Denies changed MCP tools and skills in `execute.before`.

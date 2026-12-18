@@ -8,6 +8,7 @@ import {
   filterIgnored,
   mergeRuntimeTools,
 } from "./audit.ts";
+import { loadGlobalMcpConfig, loadProjectConfig, mergeMcpMaps } from "./config.ts";
 import {
   audit,
   createLockfile,
@@ -16,19 +17,21 @@ import {
   severityCounts,
   writeLockfile,
 } from "./lockfile.ts";
-import { parseOptions } from "./options.ts";
+import { decideMcpServer, loadMcpPolicy, mcpServerDisabled } from "./mcp-policy.ts";
+import { expandPath, parseOptions } from "./options.ts";
 import { generatePolicy } from "./policy.ts";
 import { toSarif } from "./sarif.ts";
 import { realPath } from "./util.ts";
 import { VERSION } from "./version.ts";
 
-type Command = "audit" | "lock" | "check" | "diff" | "policy" | "version";
+type Command = "audit" | "lock" | "check" | "diff" | "policy" | "mcp-policy" | "version";
 
 interface Args {
   command: Command;
   directory: string;
   home: string;
   lockfile?: string;
+  policy?: string;
   format: "text" | "json" | "sarif";
   strict: boolean;
   ignore: string[];
@@ -54,7 +57,7 @@ function parseArgs(argv: readonly string[]): Args {
       index += 1;
       return argv[index] ?? "";
     };
-    if (["audit", "lock", "check", "diff", "policy", "version"].includes(arg)) {
+    if (["audit", "lock", "check", "diff", "policy", "mcp-policy", "version"].includes(arg)) {
       output.command = arg as Command;
       continue;
     }
@@ -68,6 +71,9 @@ function parseArgs(argv: readonly string[]): Args {
         break;
       case "--lockfile":
         output.lockfile = next();
+        break;
+      case "--policy":
+        output.policy = next();
         break;
       case "--json":
         output.format = "json";
@@ -105,17 +111,19 @@ function parseArgs(argv: readonly string[]): Args {
 
 function usage(): string {
   return [
-    "opencode-integrity <audit|lock|check|diff|policy|version> [options]",
+    "opencode-integrity <audit|lock|check|diff|policy|mcp-policy|version> [options]",
     "",
-    "  audit     show loaded assets and drift (exit 0)",
-    "  lock      write opencode.lock.json from the current project",
-    "  check     compare against the lockfile (exit 1 on drift)",
-    "  diff      print the drift report (exit 0)",
-    "  policy    emit OpenCode policy allow statements from the lockfile",
+    "  audit       show loaded assets and drift (exit 0)",
+    "  lock        write opencode.lock.json from the current project",
+    "  check       compare against the lockfile (exit 1 on drift)",
+    "  diff        print the drift report (exit 0)",
+    "  policy      emit OpenCode policy allow statements from the lockfile",
+    "  mcp-policy  check configured MCP servers against a trusted policy file",
     "",
     "  --directory, -C <path>  project directory (default: cwd)",
     "  --home <path>           home directory (default: $HOME)",
     "  --lockfile <path>       lockfile path (default: <project>/opencode.lock.json)",
+    "  --policy <path>         mcp-policy: trusted policy file outside the workspace",
     "  --format text|json|sarif",
     "  --strict                audit exits 1 on drift or an unlocked project",
     "  --ignore <pattern>      ignore an asset id (repeatable)",
@@ -150,6 +158,69 @@ async function main(): Promise<number> {
     args.directory,
     args.home
   );
+
+  if (args.command === "mcp-policy") {
+    if (args.policy === undefined || args.policy.trim().length === 0) {
+      console.error("mcp-policy requires --policy <path>");
+      return 1;
+    }
+    const policyPath = expandPath(args.policy, args.directory, args.home);
+    const loaded = await loadMcpPolicy(policyPath, args.directory);
+    if (loaded.error !== undefined) {
+      console.error(`MCP policy ${loaded.path}: ${loaded.error}`);
+      return 1;
+    }
+    const policy = loaded.policy;
+    if (policy === undefined) {
+      console.error(`MCP policy ${loaded.path}: no policy loaded`);
+      return 1;
+    }
+    const config = await loadProjectConfig(args.directory);
+    for (const warning of config.warnings) console.error(`warning: ${warning}`);
+    const globalConfig = args.includeGlobal ? await loadGlobalMcpConfig(args.home) : undefined;
+    if (globalConfig !== undefined) {
+      for (const warning of globalConfig.warnings) console.error(`warning: ${warning}`);
+    }
+    const unsafeMcp = config.unsafeMcp || globalConfig?.unsafeMcp === true;
+    const mcp =
+      globalConfig === undefined ? config.mcp : mergeMcpMaps(globalConfig.mcp, config.mcp);
+    const servers = Object.entries(mcp)
+      .map(([name, value]) => {
+        const decision = unsafeMcp
+          ? {
+              allowed: false,
+              reason: "MCP configuration is unsafe or unreadable; failing closed",
+            }
+          : decideMcpServer(value, policy);
+        return {
+          name,
+          disabled: mcpServerDisabled(value),
+          allowed: decision.allowed,
+          reason: decision.reason,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const blocked = servers.filter((entry) => !entry.allowed && !entry.disabled);
+    if (args.format === "json") {
+      console.log(JSON.stringify({ policy: loaded.path, unsafeMcp, servers }, null, 2));
+    } else {
+      console.log(`MCP policy ${loaded.path}`);
+      for (const server of servers) {
+        const state = server.disabled ? "disabled" : server.allowed ? "allow" : "block";
+        console.log(`  ${state.padEnd(8)} ${server.name}: ${server.reason}`);
+      }
+      if (blocked.length > 0) {
+        console.log(`summary: ${blocked.length} server(s) blocked by policy`);
+      }
+      if (unsafeMcp) {
+        console.log("summary: MCP configuration is unsafe or unreadable; failing closed");
+      }
+    }
+    if (unsafeMcp) {
+      console.error("mcp-policy: MCP configuration is unsafe or unreadable; failing closed");
+    }
+    return blocked.length > 0 || unsafeMcp ? 1 : 0;
+  }
 
   const current = await collectStaticAssets(args.directory, args.home, options);
   const rawPrevious = await readLockfile(options.lockfile);

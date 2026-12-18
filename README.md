@@ -114,6 +114,83 @@ the lock diff and restart OpenCode. MCP and skill transforms are applied at
 startup, so after `/integrity lock` in an existing session, reload to re-enable
 previously quarantined assets.
 
+## Trusted MCP policy (V2, optional)
+
+The lockfile detects changes; a trusted policy decides what may connect in the
+first place. Point `mcpPolicy` at a JSON file **outside the workspace**:
+
+```json
+{
+  "version": 1,
+  "remoteHosts": ["mcp.example.com", "*.example.net"],
+  "localCommands": ["node", "/opt/mcp/server"],
+  "allowHttp": false
+}
+```
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "@hamzaabili/opencode-integrity",
+      "options": {
+        "mode": "enforce",
+        "mcpPolicy": "/etc/opencode/opencode-integrity-policy.json"
+      }
+    }
+  ]
+}
+```
+
+- `remoteHosts` allows exact hostnames or `*.suffix` subdomains. Only the
+  hostname is compared; port, path and query are ignored. If the key is
+  omitted, remote servers are unrestricted; `[]` denies every remote server.
+- An unknown `type` is rejected instead of being treated as local.
+- `type` and server fields must be own properties on the configuration object;
+  missing types, URLs or commands and non-object entries are rejected instead
+  of falling back to an unrestricted local server.
+- Disablement is dialect-specific, matching OpenCode: V2 native entries use
+  `disabled: true` and ignore `enabled`; legacy direct `mcp.<name>` entries use
+  `enabled: false` and ignore `disabled`. Native `mcp.servers` entries win over
+  legacy entries with the same name, and `mcp.servers`/`mcp.timeout` are treated
+  as containers unless they are server configs themselves.
+- An own `__proto__` key anywhere under `mcp` changes prototypes in OpenCode's
+  JSONC parser and cannot be interpreted faithfully here, so it fails closed:
+  `mcp-policy` blocks all servers and exits `1`, and the V2 runtime policy
+  removes all enabled servers in `enforce` mode. Config files using OpenCode
+  `{file:...}` or `{env:...}` substitutions are likewise rejected because this
+  tool parses raw JSONC without applying them. Unreadable or invalid project or
+  global MCP configs fail closed the same way. Server maps are built with own
+  data properties so names such as `constructor` are not dropped.
+- Hostnames must be bare DNS names (no IPv6 literal) and local command entries
+  cannot contain whitespace; such entries fail closed.
+- `localCommands` allows an exact command path (entries containing `/`) or a
+  basename such as `node`. If omitted, local servers are unrestricted; `[]`
+  denies every local server.
+- `allowHttp` defaults to `false`, so remote servers must use HTTPS.
+- In `enforce` mode a missing, unreadable or invalid policy (or unsafe MCP
+  configuration) removes every enabled MCP server before connection. In `warn`
+  mode violations are logged and nothing is removed.
+- The file must be outside the workspace. A project-owned policy would let the
+  project grant itself a new host or command. Configure the plugin (and
+  `mcpPolicy`) in global or managed config (`~/.config/opencode/opencode.json`
+  or `/etc/opencode/opencode.json`) where you can: a project `opencode.json`
+  can change plugin options, and can remove the plugin before it runs.
+- The policy applies whenever `mcpPolicy` is set, regardless of `include`;
+  `include` only scopes lockfile comparison. On a V2 build without
+  `ctx.mcp.transform` the adapter logs that it cannot apply the policy.
+- V1 has no MCP transform hook: with `mcpPolicy` set it logs that the policy is
+  not enforced there. Use `mcp-policy` in CI for a V1 project.
+- This is a transport gate, not a sandbox. It does not inspect server behavior,
+  redirects or OAuth flows, and a basename entry such as `node` covers every
+  script that interpreter can run. Prefer absolute paths for local commands.
+- A policy-blocked server is removed before OpenCode connects. The runtime
+  integrity audit can then report it as removed from the lockfile; the two
+  checks are independent by design. In `enforce` mode that removed entry can
+  also count as MCP drift when the runtime lists servers, so a Code Mode
+  `execute` call can be denied until you relock after intentionally dropping a
+  server.
+
 ## CLI
 
 ```sh
@@ -122,6 +199,7 @@ npx @hamzaabili/opencode-integrity lock
 npx @hamzaabili/opencode-integrity check [--format text|json|sarif]
 npx @hamzaabili/opencode-integrity diff
 npx @hamzaabili/opencode-integrity policy [--deny-unlisted] [--include plugins,mcp,skills]
+npx @hamzaabili/opencode-integrity mcp-policy --policy /etc/opencode/opencode-integrity-policy.json
 ```
 
 - `check` exits `1` on drift or when no lockfile exists.
@@ -129,6 +207,13 @@ npx @hamzaabili/opencode-integrity policy [--deny-unlisted] [--include plugins,m
   only verifiable by the running V2 adapter. Use `/integrity check` or the
   `integrity_status` tool inside OpenCode for the full check.
 - `audit --strict` exits `1` on drift or an unlocked project.
+- `mcp-policy` validates the trusted policy file and checks the configured
+  project MCP servers without starting them. It exits `1` on an invalid policy
+  or an enabled server that the policy blocks (V1 `enabled: false` and V2
+  `disabled: true` are reported as disabled). `--json` is supported.
+  `--include-global` adds the global MCP config from `~/.config/opencode`;
+  without it only project config is checked. Project config warnings are
+  printed to stderr.
 - `policy` emits native OpenCode `mcp.use`, `skill.use` and `plugin.use`
   statements from the lockfile. Policies default to allow, so allow statements
   alone restrict nothing. `--deny-unlisted` prepends `deny *` for each included
@@ -151,6 +236,7 @@ npx @hamzaabili/opencode-integrity policy [--deny-unlisted] [--include plugins,m
 | `include` | `["plugins","mcp","skills"]` | Asset classes to inspect. |
 | `ignore` | `[]` | Asset ids or globs to ignore, e.g. `mcp:local-dev`, `skill:experimental-*`. |
 | `includeGlobal` | `false` | Include global MCP config and, at runtime, global plugins/skills. Project-scoped assets are the default so a committed lock stays portable. |
+| `mcpPolicy` | unset | Trusted MCP transport policy file outside the workspace. Applied in V2 before servers connect; disabled by default. |
 | `trace` | unset | Reserved for redacted diagnostics. |
 
 ## Capabilities and suspicious content

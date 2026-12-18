@@ -1,7 +1,7 @@
 import { dirname } from "node:path";
 import { mcpConfigAsset, mcpToolsForServer, pluginAsset, skillAssetFromInfo } from "./assets.ts";
 import { filterAssets, filterIgnored } from "./audit.ts";
-import { loadGlobalMcp, loadProjectConfig, pluginAssetKey } from "./config.ts";
+import { loadGlobalMcpConfig, loadProjectConfig, mergeMcpMaps, pluginAssetKey } from "./config.ts";
 import { audit, createLockfile, readLockfile, writeLockfile } from "./lockfile.ts";
 import type { Assets, AuditResult, Lockfile, Options } from "./types.ts";
 import { hashDirectory, isInside, isInsideReal } from "./util.ts";
@@ -104,7 +104,12 @@ export async function collectRuntime(
   }
 
   const mcp: Record<string, Assets["mcp"][string]> = {};
-  const mcpConfig = includeGlobal ? { ...(await loadGlobalMcp(home)), ...config.mcp } : config.mcp;
+  let mcpConfig = config.mcp;
+  if (includeGlobal) {
+    const globalConfig = await loadGlobalMcpConfig(home);
+    warnings.push(...globalConfig.warnings);
+    mcpConfig = mergeMcpMaps(globalConfig.mcp, config.mcp);
+  }
   for (const [name, value] of Object.entries(mcpConfig)) {
     const asset = mcpConfigAsset(name, value);
     if (asset === undefined) continue;

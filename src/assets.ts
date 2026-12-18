@@ -213,14 +213,12 @@ export async function scanSkills(
 
 export function mcpConfigAsset(_name: string, config: unknown): McpAsset | undefined {
   if (!isObject(config)) return undefined;
+  const ownType = Object.hasOwn(config, "type") ? config.type : undefined;
+  const ownUrl = Object.hasOwn(config, "url") ? config.url : undefined;
   const type =
-    typeof config.type === "string"
-      ? config.type
-      : typeof config.url === "string"
-        ? "remote"
-        : "local";
+    typeof ownType === "string" ? ownType : typeof ownUrl === "string" ? "remote" : "local";
   const transport = type === "remote" ? "remote" : "local";
-  if (config.disabled === true) return undefined;
+  if (Object.hasOwn(config, "disabled") && config.disabled === true) return undefined;
 
   const commandValue = config.command;
   const command = Array.isArray(commandValue)

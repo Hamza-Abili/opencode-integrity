@@ -1,7 +1,9 @@
 import { homedir } from "node:os";
 import { mcpConfigAsset, normalizeSkillPath } from "./assets.ts";
 import { describeAudit } from "./audit.ts";
+import { loadGlobalMcpConfig, loadProjectConfig } from "./config.ts";
 import { readLockfile } from "./lockfile.ts";
+import { decideMcpServer, loadMcpPolicy, mcpServerDisabled } from "./mcp-policy.ts";
 import { parseOptions } from "./options.ts";
 import {
   changedMCPServers,
@@ -44,6 +46,7 @@ interface V2Context extends RuntimeContext {
       callback: (editor: {
         list(): readonly [string, Json][];
         update(name: string, update: (value: Json) => void): void;
+        remove(name: string): void;
       }) => void
     ): Promise<Disposable>;
   };
@@ -130,6 +133,51 @@ export async function setup(
       })
     );
   }
+  // Enforce the trusted MCP transport allowlist before any server can connect.
+  if (options.mcpPolicy !== undefined) {
+    const loaded = await loadMcpPolicy(options.mcpPolicy, directory);
+    if (loaded.error !== undefined) {
+      console.error(`[opencode-integrity] MCP policy ${loaded.path}: ${loaded.error}`);
+    }
+    const project = await loadProjectConfig(directory);
+    const global = await loadGlobalMcpConfig(home);
+    const unsafeReason =
+      project.unsafeMcp || global.unsafeMcp
+        ? "MCP configuration is unsafe or unreadable; policy is failing closed"
+        : undefined;
+    if (unsafeReason !== undefined) {
+      console.error(`[opencode-integrity] ${unsafeReason}`);
+    }
+    if (ctx.mcp?.transform === undefined) {
+      console.error(
+        "[opencode-integrity] MCP policy cannot be applied: ctx.mcp.transform is unavailable"
+      );
+    } else {
+      disposables.push(
+        await ctx.mcp.transform((editor) => {
+          for (const [name, config] of editor.list()) {
+            if (mcpServerDisabled(config, "v2")) continue;
+            const decision =
+              loaded.policy === undefined
+                ? { allowed: false, reason: `policy invalid: ${loaded.error ?? "unreadable"}` }
+                : unsafeReason !== undefined
+                  ? { allowed: false, reason: unsafeReason }
+                  : decideMcpServer(config, loaded.policy);
+            if (decision.allowed) continue;
+            if (options.mode === "warn") {
+              console.error(
+                `[opencode-integrity] MCP policy would block ${name}: ${decision.reason}`
+              );
+            } else {
+              editor.remove(name);
+              console.error(`[opencode-integrity] MCP policy blocked ${name}: ${decision.reason}`);
+            }
+          }
+        })
+      );
+    }
+  }
+
   let cached: RuntimeAudit | undefined;
   let enforcement: RuntimeAudit | undefined;
   let warnedSession: string | undefined;
