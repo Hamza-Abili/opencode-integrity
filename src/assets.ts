@@ -204,7 +204,10 @@ export async function pluginAsset(
   // An OpenCode cache install pins its dependency closure (with npm integrity
   // hashes) in the install directory's package-lock.json.
   let dependencyLockHash: string | undefined;
-  if (!local && isInside(cacheDir, realRoot)) {
+  // Compare canonical paths: the cache can sit behind a symlink (macOS
+  // /var -> /private/var), while realRoot is already resolved.
+  const realCache = await realpath(cacheDir).catch(() => cacheDir);
+  if (!local && isInside(realCache, realRoot)) {
     const marker = join("node_modules", packageNameAndSpec(ref.target).name);
     if (root.endsWith(marker)) {
       const installDir = root.slice(0, root.length - marker.length - 1);
