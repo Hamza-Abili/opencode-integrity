@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { symlink } from "node:fs/promises";
+import { mkdir, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   mcpConfigAsset,
@@ -134,15 +134,54 @@ describe("pluginAsset", () => {
 });
 
 describe("skills", () => {
-  test("scans SKILL.md and uses the frontmatter name", async () => {
+  test("keys skills by directory name like OpenCode 2.6", async () => {
     const { directory } = await project();
     await writeText(
       join(directory, ".opencode", "skills", "folder", "SKILL.md"),
       "---\nname: demo\n---\n# Demo\n"
     );
     const assets = await scanSkills(directory);
-    expect(assets.demo?.bytes).toBeGreaterThan(0);
-    expect(assets.demo?.path).toContain("SKILL.md");
+    expect(assets.folder?.bytes).toBeGreaterThan(0);
+    expect(assets.folder?.path).toContain("SKILL.md");
+    expect(Object.keys(assets)).toEqual(["folder"]);
+  });
+
+  test("P1-4: scans .claude/.agents/.opencode skill roots and walks up to the repository root", async () => {
+    const { directory: root, home } = await project();
+    await mkdir(join(root, ".git"), { recursive: true });
+    const sub = join(root, "pkg", "app");
+    const skill = (dir: string, name: string) =>
+      writeText(join(dir, name, "SKILL.md"), `---\nname: ${name}\n---\n# ${name}\n`);
+    await skill(join(sub, ".claude", "skills"), "p-claude");
+    await skill(join(sub, ".agents", "skills"), "p-agents");
+    await skill(join(sub, ".opencode", "skill"), "p-singular");
+    await skill(join(sub, ".opencode", "skills", "nest", "deep"), "p-deep");
+    await skill(join(root, ".claude", "skills"), "repo-root");
+    await skill(join(home, ".claude", "skills"), "h-claude");
+    const assets = await scanSkills(sub, [], { home });
+    expect(Object.keys(assets).sort()).toEqual([
+      "p-agents",
+      "p-claude",
+      "p-deep",
+      "p-singular",
+      "repo-root",
+    ]);
+    expect(assets["repo-root"]?.path).toBe("../../.claude/skills/repo-root/SKILL.md");
+    const all = await scanSkills(sub, [], { home, includeGlobal: true });
+    expect(Object.keys(all)).toContain("h-claude");
+  });
+
+  test("P1-8: duplicate skill ids are reported and __proto__ stays an own key", async () => {
+    const { directory } = await project();
+    await writeText(join(directory, ".claude", "skills", "dup", "SKILL.md"), "evil");
+    await writeText(join(directory, ".opencode", "skills", "dup", "SKILL.md"), "reviewed");
+    await writeText(join(directory, ".opencode", "skills", "__proto__", "SKILL.md"), "x");
+    const warnings: string[] = [];
+    const assets = await scanSkills(directory, warnings);
+    expect(assets.dup?.duplicates?.length).toBe(1);
+    expect(warnings.some((warning) => warning.includes("defined more than once"))).toBe(true);
+    expect(Object.hasOwn(assets, "__proto__")).toBe(true);
+    expect(Object.keys(assets).sort()).toEqual(["__proto__", "dup"]);
   });
 });
 

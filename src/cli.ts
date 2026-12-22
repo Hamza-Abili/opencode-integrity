@@ -8,12 +8,17 @@ import {
   filterIgnored,
   mergeRuntimeTools,
 } from "./audit.ts";
-import { loadGlobalMcpConfig, loadProjectConfig, mergeMcpMaps } from "./config.ts";
+import {
+  loadGlobalMcpConfig,
+  loadOutsideMcpConfig,
+  loadProjectConfig,
+  mergeMcpMaps,
+} from "./config.ts";
 import {
   audit,
   createLockfile,
   formatDrift,
-  readLockfile,
+  loadLockfile,
   severityCounts,
   writeLockfile,
 } from "./lockfile.ts";
@@ -21,7 +26,7 @@ import { decideMcpServer, loadMcpPolicy, mcpServerDisabled } from "./mcp-policy.
 import { expandPath, parseOptions } from "./options.ts";
 import { generatePolicy } from "./policy.ts";
 import { toSarif } from "./sarif.ts";
-import { realPath } from "./util.ts";
+import { compareStrings, realPath } from "./util.ts";
 import { VERSION } from "./version.ts";
 
 type Command = "audit" | "lock" | "check" | "diff" | "policy" | "mcp-policy" | "version";
@@ -175,15 +180,23 @@ async function main(): Promise<number> {
       console.error(`MCP policy ${loaded.path}: no policy loaded`);
       return 1;
     }
-    const config = await loadProjectConfig(args.directory);
+    const context = { home: args.home };
+    const config = await loadProjectConfig(args.directory, context);
     for (const warning of config.warnings) console.error(`warning: ${warning}`);
-    const globalConfig = args.includeGlobal ? await loadGlobalMcpConfig(args.home) : undefined;
-    if (globalConfig !== undefined) {
-      for (const warning of globalConfig.warnings) console.error(`warning: ${warning}`);
-    }
-    const unsafeMcp = config.unsafeMcp || globalConfig?.unsafeMcp === true;
+    const globalConfig = args.includeGlobal
+      ? await loadGlobalMcpConfig(args.home, context)
+      : undefined;
+    const outsideConfig = args.includeGlobal
+      ? await loadOutsideMcpConfig(args.directory, context)
+      : undefined;
+    for (const warning of [...(globalConfig?.warnings ?? []), ...(outsideConfig?.warnings ?? [])])
+      console.error(`warning: ${warning}`);
+    const unsafeMcp =
+      config.unsafeMcp || globalConfig?.unsafeMcp === true || outsideConfig?.unsafeMcp === true;
     const mcp =
-      globalConfig === undefined ? config.mcp : mergeMcpMaps(globalConfig.mcp, config.mcp);
+      globalConfig === undefined
+        ? config.mcp
+        : mergeMcpMaps(globalConfig.mcp, outsideConfig?.mcp, config.mcp);
     const servers = Object.entries(mcp)
       .map(([name, value]) => {
         const decision = unsafeMcp
@@ -191,7 +204,7 @@ async function main(): Promise<number> {
               allowed: false,
               reason: "MCP configuration is unsafe or unreadable; failing closed",
             }
-          : decideMcpServer(value, policy);
+          : decideMcpServer(value, policy, { workspace: args.directory });
         return {
           name,
           disabled: mcpServerDisabled(value),
@@ -199,7 +212,7 @@ async function main(): Promise<number> {
           reason: decision.reason,
         };
       })
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort((a, b) => compareStrings(a.name, b.name));
     const blocked = servers.filter((entry) => !entry.allowed && !entry.disabled);
     if (args.format === "json") {
       console.log(JSON.stringify({ policy: loaded.path, unsafeMcp, servers }, null, 2));
@@ -223,11 +236,15 @@ async function main(): Promise<number> {
   }
 
   const current = await collectStaticAssets(args.directory, args.home, options);
-  const rawPrevious = await readLockfile(options.lockfile);
+  const loaded = await loadLockfile(options.lockfile);
+  const rawPrevious = loaded.lockfile;
   const previous =
     rawPrevious === undefined
       ? undefined
       : { ...rawPrevious, assets: filterAssets(rawPrevious.assets, options.include) };
+  if (loaded.status === "invalid" && args.command !== "lock") {
+    console.error(`error: lockfile ${options.lockfile} is invalid (JSON or schema)`);
+  }
 
   if (args.command === "lock") {
     const merged = filterAssets(mergeRuntimeTools(current.assets, previous), options.include);
@@ -235,6 +252,7 @@ async function main(): Promise<number> {
     await writeLockfile(options.lockfile, lockfile);
     if (args.format === "json") console.log(JSON.stringify(lockfile, null, 2));
     else {
+      for (const warning of current.warnings) console.error(`warning: ${warning}`);
       console.log(`locked ${options.lockfile}`);
       console.log(
         `assets: ${Object.keys(merged.plugins).length} plugin(s), ${Object.keys(merged.mcp).length} MCP server(s), ${Object.keys(merged.skills).length} skill(s)`
@@ -275,7 +293,7 @@ async function main(): Promise<number> {
   }
 
   const merged = filterAssets(mergeRuntimeTools(current.assets, previous), options.include);
-  const result = audit(previous?.assets, merged, current.warnings, false);
+  const result = audit(previous?.assets, merged, current.warnings, false, loaded.status);
   const drift = filterIgnored(result.drift, options.ignore);
   const final = { ...result, drift, ok: drift.length === 0 };
 

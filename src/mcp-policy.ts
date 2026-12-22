@@ -1,5 +1,6 @@
-import { basename, resolve } from "node:path";
-import { isInsideReal, parseJsonc, readTextFileCapped } from "./util.ts";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { isInsideReal, parseJsonc, readTextFileCapped, realPath } from "./util.ts";
 
 /**
  * A trusted, user-owned MCP transport allowlist. It is deliberately separate
@@ -10,7 +11,64 @@ export interface McpPolicy {
   readonly version: 1;
   readonly remoteHosts?: readonly string[];
   readonly localCommands?: readonly string[];
+  /** Environment keys a local server may set even though they can redirect execution. */
+  readonly allowEnv?: readonly string[];
   readonly allowHttp: boolean;
+}
+
+export interface McpPolicyContext {
+  /** Workspace directory; an allowlisted absolute command must resolve outside it. */
+  readonly workspace?: string;
+}
+
+/**
+ * Environment keys that change which code a local server runs (search paths,
+ * preload/injection hooks, interpreter startup files). A project cannot set
+ * them unless the trusted policy lists them in `allowEnv`.
+ */
+const DANGEROUS_ENV = [
+  /^PATH$/i,
+  /^LD_/i,
+  /^DYLD_/i,
+  /^NODE_OPTIONS$/i,
+  /^NODE_PATH$/i,
+  /^NODE_REPL_EXTERNAL_MODULE$/i,
+  /^BUN_/i,
+  /^DENO_/i,
+  /^NPM_CONFIG_/i,
+  /^UV_/i,
+  /^PYTHON(PATH|STARTUP|HOME|USERBASE|INSPECT|EXECUTABLE|WARNINGS)$/i,
+  /^PERL5(LIB|OPT|DB)$/i,
+  /^PERLLIB$/i,
+  /^RUBY(OPT|LIB)$/i,
+  /^GEM_(HOME|PATH)$/i,
+  /^BASH_ENV$/i,
+  /^ENV$/i,
+  /^ZDOTDIR$/i,
+  /^SHELLOPTS$/i,
+  /^JAVA_TOOL_OPTIONS$/i,
+  /^_JAVA_OPTIONS$/i,
+  /^JDK_JAVA_OPTIONS$/i,
+  /^CLASSPATH$/i,
+  /^DOTNET_STARTUP_HOOKS$/i,
+  /^GIT_(EXEC_PATH|CONFIG.*|SSH.*|ASKPASS)$/i,
+  /^HOME$/i,
+  /^XDG_CONFIG_HOME$/i,
+  /^GCONV_PATH$/i,
+  /^LUA_(PATH|CPATH|INIT)/i,
+  /^ELECTRON_RUN_AS_NODE$/i,
+  /^YARN_/i,
+  /^PNPM_/i,
+  /^COREPACK_/i,
+  /^RUSTC_WRAPPER$/i,
+  /^CARGO_/i,
+  /^GOFLAGS$/i,
+  /^PYTHONNOUSERSITE$/i,
+  /^PIP_/i,
+];
+
+export function dangerousEnvKey(key: string): boolean {
+  return DANGEROUS_ENV.some((pattern) => pattern.test(key));
 }
 
 export interface McpPolicyLoad {
@@ -68,7 +126,7 @@ function hostPattern(value: string): string | undefined {
 /** Validate and normalize a policy document. Unknown keys are rejected. */
 export function parseMcpPolicy(value: unknown): { policy?: McpPolicy; error?: string } {
   if (!isObject(value)) return { error: "policy must be a JSON object" };
-  const allowed = new Set(["version", "remoteHosts", "localCommands", "allowHttp"]);
+  const allowed = new Set(["version", "remoteHosts", "localCommands", "allowEnv", "allowHttp"]);
   const unknown = Object.keys(value).filter((key) => !allowed.has(key));
   if (unknown.length > 0) return { error: `unknown key(s): ${unknown.join(", ")}` };
   if (value.version !== 1) return { error: "version must be 1" };
@@ -77,6 +135,8 @@ export function parseMcpPolicy(value: unknown): { policy?: McpPolicy; error?: st
   if (remote.error !== undefined) return { error: remote.error };
   const local = stringArray(value.localCommands, "localCommands");
   if (local.error !== undefined) return { error: local.error };
+  const env = stringArray(value.allowEnv, "allowEnv");
+  if (env.error !== undefined) return { error: env.error };
   if (remote.values === undefined && local.values === undefined) {
     return { error: "at least one of remoteHosts or localCommands is required" };
   }
@@ -94,6 +154,9 @@ export function parseMcpPolicy(value: unknown): { policy?: McpPolicy; error?: st
   for (const entry of local.values ?? []) {
     if (/\s/.test(entry))
       return { error: `localCommands entries must not contain whitespace: ${entry}` };
+    const path = entry.includes("/") || entry.includes("\\");
+    if (path && !isAbsolute(entry))
+      return { error: `localCommands path entries must be absolute: ${entry}` };
     localCommands.push(entry);
   }
 
@@ -102,6 +165,7 @@ export function parseMcpPolicy(value: unknown): { policy?: McpPolicy; error?: st
       version: 1,
       ...(remote.values === undefined ? {} : { remoteHosts }),
       ...(local.values === undefined ? {} : { localCommands }),
+      ...(env.values === undefined ? {} : { allowEnv: env.values }),
       allowHttp: value.allowHttp === true,
     },
   };
@@ -143,15 +207,88 @@ function allowedHost(host: string, patterns: readonly string[]): boolean {
   });
 }
 
-function allowedCommand(command: string, patterns: readonly string[]): boolean {
-  const name = basename(command);
-  return patterns.some((pattern) =>
-    pattern.includes("/") || pattern.includes("\\") ? pattern === command : pattern === name
+function hasPathSeparator(value: string): boolean {
+  return value.includes("/") || value.includes("\\");
+}
+
+/**
+ * A bare entry (`node`) matches only a bare command that OpenCode resolves
+ * through PATH; it never matches `./tools/node` or `/tmp/evil/node`. A path
+ * entry must be absolute and match an absolute command exactly, both
+ * lexically and after resolving symlinks, and must not live in the workspace.
+ */
+/** True when the path or one of its ancestors is a symlink that does not resolve. */
+function danglingSymlink(path: string): boolean {
+  let current = resolve(path);
+  for (;;) {
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        try {
+          realpathSync(current);
+        } catch {
+          return true;
+        }
+      }
+    } catch {
+      // Missing entry: not a symlink; keep checking ancestors.
+    }
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+function allowedCommand(
+  command: string,
+  patterns: readonly string[],
+  context: McpPolicyContext
+): { allowed: boolean; reason: string } {
+  if (!hasPathSeparator(command)) {
+    return patterns.includes(command)
+      ? { allowed: true, reason: `command ${command} is allowed` }
+      : { allowed: false, reason: `command ${command} is not in localCommands` };
+  }
+  if (!isAbsolute(command)) {
+    return { allowed: false, reason: `relative command path ${command} is not allowed` };
+  }
+  if (danglingSymlink(command)) {
+    // A dangling symlink on the path can be retargeted after the check.
+    return { allowed: false, reason: `command ${command} cannot be resolved (dangling symlink)` };
+  }
+  const real = realPath(command);
+  const match = patterns.find(
+    (pattern) => hasPathSeparator(pattern) && pattern === command && realPath(pattern) === real
   );
+  if (match === undefined) {
+    return { allowed: false, reason: `command ${command} is not in localCommands` };
+  }
+  if (context.workspace !== undefined && isInsideReal(context.workspace, command)) {
+    return { allowed: false, reason: `command ${command} resolves inside the workspace` };
+  }
+  return { allowed: true, reason: `command ${command} is allowed` };
+}
+
+function environmentEntries(config: Record<string, unknown>): {
+  keys?: string[];
+  error?: string;
+} {
+  const keys: string[] = [];
+  for (const field of ["environment", "env"]) {
+    if (!Object.hasOwn(config, field)) continue;
+    const value = config[field];
+    if (value === undefined) continue;
+    if (!isObject(value)) return { error: `${field} must be an object` };
+    keys.push(...Object.keys(value));
+  }
+  return { keys };
 }
 
 /** Decide whether one MCP server configuration is allowed by the policy. */
-export function decideMcpServer(config: unknown, policy: McpPolicy): McpPolicyDecision {
+export function decideMcpServer(
+  config: unknown,
+  policy: McpPolicy,
+  context: McpPolicyContext = {}
+): McpPolicyDecision {
   if (!isObject(config)) return { allowed: false, reason: "server configuration is not an object" };
   const type = Object.hasOwn(config, "type") ? config.type : undefined;
   if (type !== "local" && type !== "remote") {
@@ -201,7 +338,17 @@ export function decideMcpServer(config: unknown, policy: McpPolicy): McpPolicyDe
   }
   if (policy.localCommands === undefined)
     return { allowed: true, reason: "local commands are unrestricted" };
-  return allowedCommand(executable, policy.localCommands)
-    ? { allowed: true, reason: `command ${basename(executable)} is allowed` }
-    : { allowed: false, reason: `command ${basename(executable)} is not in localCommands` };
+  const environment = environmentEntries(config);
+  if (environment.error !== undefined) return { allowed: false, reason: environment.error };
+  const allowEnv = new Set((policy.allowEnv ?? []).map((key) => key.toUpperCase()));
+  const risky = (environment.keys ?? []).filter(
+    (key) => dangerousEnvKey(key) && !allowEnv.has(key.toUpperCase())
+  );
+  if (risky.length > 0) {
+    return {
+      allowed: false,
+      reason: `environment ${risky.join(", ")} can redirect execution; add it to allowEnv to permit it`,
+    };
+  }
+  return allowedCommand(executable, policy.localCommands, context);
 }

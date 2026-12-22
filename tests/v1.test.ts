@@ -55,6 +55,19 @@ describe("V1 adapter", () => {
     ).rejects.toThrow("MCP server demo changed");
   });
 
+  test("P1-9: ignore patterns are honored in V1 enforce", async () => {
+    const { directory, home } = await fixture();
+    await writeJson(join(directory, "opencode.json"), {
+      plugins: [],
+      mcp: { demo: { type: "local", command: ["node", "other.mjs"] } },
+    });
+    const hooks = await server({ directory }, { mode: "enforce", ignore: ["mcp:demo"] }, { home });
+    await hooks["tool.execute.before"]?.(
+      { tool: "demo_search", sessionID: "s", callID: "c" },
+      { args: {} }
+    );
+  });
+
   test("include:plugins ignores changed skills", async () => {
     const { directory, home } = await fixture();
     await writeText(
@@ -80,11 +93,23 @@ describe("V1 adapter", () => {
     expect(output.system.join("\n")).toContain("drift detected");
   });
 
-  test("does not block when the lockfile is missing", async () => {
+  test("P0-2: fails closed in enforce when the lockfile is missing or invalid", async () => {
     const { directory, home } = await fixture();
     await Bun.write(join(directory, "opencode.lock.json"), "");
     const hooks = await server({ directory }, { mode: "enforce" }, { home });
-    await hooks["tool.execute.before"]?.(
+    await expect(
+      hooks["tool.execute.before"]?.(
+        { tool: "skill", sessionID: "s", callID: "c" },
+        { args: { name: "demo" } }
+      )
+    ).rejects.toThrow("lockfile invalid");
+    const open = await server({ directory }, { mode: "enforce", allowUnlocked: true }, { home });
+    await open["tool.execute.before"]?.(
+      { tool: "skill", sessionID: "s", callID: "c" },
+      { args: { name: "demo" } }
+    );
+    const warn = await server({ directory }, { mode: "warn" }, { home });
+    await warn["tool.execute.before"]?.(
       { tool: "skill", sessionID: "s", callID: "c" },
       { args: { name: "demo" } }
     );

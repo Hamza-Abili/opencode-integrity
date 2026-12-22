@@ -88,8 +88,34 @@ export function hashText(value: string): string {
   return `sha256:${sha256(value)}`;
 }
 
-export function shortHash(value: string): string {
-  return value.replace(/^sha256:/, "").slice(0, 12);
+/** Locale-independent, code-unit order. `localeCompare` depends on ICU and folds NFC/NFD. */
+export function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** A record without a prototype, so `__proto__`/`constructor` keys stay ordinary own data. */
+export function nullRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+/** Own-property lookup: never resolves inherited `constructor`, `toString`, ... */
+export function own<T>(value: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+  return value !== undefined && Object.hasOwn(value, key) ? value[key] : undefined;
+}
+
+/** Copy own enumerable entries into a null-prototype record without invoking setters. */
+export function toNullRecord<T>(value: unknown): Record<string, T> {
+  const output = nullRecord<T>();
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return output;
+  for (const key of Object.keys(value)) {
+    Object.defineProperty(output, key, {
+      value: (value as Record<string, T>)[key],
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return output;
 }
 
 /** Deterministic JSON: object keys are sorted at every depth. */
@@ -144,7 +170,8 @@ export async function hashDirectory(
   maxFiles = 5000,
   maxBytes = 50 * 1024 * 1024
 ): Promise<DirectoryHash> {
-  const files: Array<{ path: string; content: Buffer }> = [];
+  // Store per-file digests, not contents, so peak memory stays near one file.
+  const files: Array<{ path: string; digest: string }> = [];
   const visited = new Set<string>();
   let bytes = 0;
   let truncated = false;
@@ -169,7 +196,7 @@ export async function hashDirectory(
     } catch {
       return;
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => compareStrings(a.name, b.name));
     for (const entry of entries) {
       if (files.length >= maxFiles || bytes >= maxBytes) {
         truncated = true;
@@ -206,7 +233,7 @@ export async function hashDirectory(
         } catch {
           // Broken link: the target string is still hashed.
         }
-        files.push({ path: relative(root, path), content });
+        files.push({ path: relative(root, path), digest: sha256(content.toString("base64")) });
         bytes += content.byteLength;
         continue;
       }
@@ -218,7 +245,7 @@ export async function hashDirectory(
           return;
         }
         const content = await readFile(path);
-        files.push({ path: relative(root, path), content });
+        files.push({ path: relative(root, path), digest: sha256(content.toString("base64")) });
         bytes += content.byteLength;
       } catch {
         // Unreadable files are skipped, not fatal.
@@ -228,8 +255,8 @@ export async function hashDirectory(
 
   await walk(root, 0);
   const lines = files
-    .sort((a, b) => a.path.localeCompare(b.path))
-    .map((file) => `${file.path}\0${sha256(file.content.toString("base64"))}`);
+    .sort((a, b) => compareStrings(a.path, b.path))
+    .map((file) => `${file.path}\0${file.digest}`);
   return {
     hash: hashText(lines.join("\n")),
     files: files.length,
@@ -302,23 +329,94 @@ export function parseJsonc(text: string): unknown {
 
 export interface JsoncConfigRead {
   readonly data: unknown;
-  /** Raw config contains OpenCode `{file:...}` or `{env:...}` substitutions. */
+  /** Raw config contained OpenCode `{file:...}` or `{env:...}` substitutions (expanded). */
   readonly hasSubstitutions: boolean;
 }
 
-export async function readJsoncConfigFile(path: string): Promise<JsoncConfigRead> {
+export interface SubstitutionContext {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly home?: string;
+}
+
+function substituteEnv(
+  text: string,
+  env: Readonly<Record<string, string | undefined>>,
+  jsonEscape: boolean
+): string {
+  return text.replace(/\{env:([^}]+)\}/g, (_match, name: string) => {
+    const value = (Object.hasOwn(env, name) ? env[name] : undefined) ?? "";
+    return jsonEscape ? JSON.stringify(value).slice(1, -1) : value;
+  });
+}
+
+function parses(text: string): boolean {
+  try {
+    parseJsonc(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function substituteFiles(text: string, configPath: string, home: string): Promise<string> {
+  let output = "";
+  let last = 0;
+  for (const match of text.matchAll(/\{file:[^}]+\}/g)) {
+    const token = match[0];
+    const index = match.index ?? 0;
+    output += text.slice(last, index);
+    const lineStart = text.lastIndexOf("\n", index - 1) + 1;
+    if (text.slice(lineStart, index).trimStart().startsWith("//")) {
+      output += token;
+      last = index + token.length;
+      continue;
+    }
+    const reference = token.slice(6, -1);
+    const expanded = reference.startsWith("~/") ? join(home, reference.slice(2)) : reference;
+    const target = resolve(dirname(configPath), expanded);
+    const content = (await readTextFileCapped(target)) ?? "";
+    output += JSON.stringify(content.trim()).slice(1, -1);
+    last = index + token.length;
+  }
+  return output + text.slice(last);
+}
+
+/**
+ * Mirror OpenCode's config variable substitution: `{env:NAME}` first (JSON
+ * escaped only when the raw value would break parsing), then `{file:path}`
+ * relative to the config file, trimmed and JSON-escaped, skipped on `//`
+ * comment lines.
+ */
+export async function substituteConfigText(
+  text: string,
+  configPath: string,
+  context: SubstitutionContext = {}
+): Promise<string> {
+  const env = context.env ?? process.env;
+  const home = context.home ?? process.env.HOME ?? "";
+  if (!text.includes("{file:")) {
+    if (!text.includes("{env:")) return text;
+    const raw = substituteEnv(text, env, false);
+    return parses(raw) ? raw : substituteEnv(text, env, true);
+  }
+  const raw = await substituteFiles(substituteEnv(text, env, false), configPath, home);
+  if (!text.includes("{env:") || parses(raw)) return raw;
+  return await substituteFiles(substituteEnv(text, env, true), configPath, home);
+}
+
+export async function readJsoncConfigFile(
+  path: string,
+  context: SubstitutionContext = {}
+): Promise<JsoncConfigRead> {
   const text = await readTextFile(path);
   if (text === undefined) return { data: undefined, hasSubstitutions: false };
   const hasSubstitutions = /\{(?:file|env):[^}]+\}/.test(text);
   try {
-    return { data: parseJsonc(text), hasSubstitutions };
+    const expanded = hasSubstitutions ? await substituteConfigText(text, path, context) : text;
+    return { data: parseJsonc(expanded), hasSubstitutions };
   } catch {
     return { data: undefined, hasSubstitutions };
   }
-}
-
-export async function readJsoncFile(path: string): Promise<unknown> {
-  return (await readJsoncConfigFile(path)).data;
 }
 
 export function globMatch(pattern: string, value: string): boolean {
@@ -368,6 +466,22 @@ export function detectSuspicious(text: string): string[] {
   return SUSPICIOUS_PATTERNS.filter(([, pattern]) => pattern.test(text)).map(([name]) => name);
 }
 
-export function truncate(text: string, max = 400): string {
-  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+function unsafeCodePoint(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    code === 0x7f ||
+    (code >= 0x200b && code <= 0x200d) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff
+  );
+}
+
+/** Make project-controlled text safe to embed in a prompt: no control/bidi chars, capped. */
+export function promptSafe(text: string, max = 200): string {
+  let cleaned = "";
+  for (const character of text) {
+    cleaned += unsafeCodePoint(character.codePointAt(0) ?? 0) ? " " : character;
+  }
+  return cleaned.length <= max ? cleaned : `${cleaned.slice(0, max - 1)}…`;
 }

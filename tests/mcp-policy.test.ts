@@ -122,13 +122,14 @@ describe("decideMcpServer", () => {
     );
   });
 
-  test("allows local commands by exact path or basename", () => {
+  test("allows local commands by exact path or bare basename", () => {
     expect(decideMcpServer({ type: "local", command: ["node", "server.js"] }, policy).allowed).toBe(
       true
     );
+    // A basename entry only covers the bare command OpenCode resolves via PATH.
     expect(
       decideMcpServer({ type: "local", command: ["/usr/bin/node", "server.js"] }, policy).allowed
-    ).toBe(true);
+    ).toBe(false);
     expect(decideMcpServer({ type: "local", command: ["/opt/mcp/server"] }, policy).allowed).toBe(
       true
     );
@@ -136,6 +137,79 @@ describe("decideMcpServer", () => {
       decideMcpServer({ type: "local", command: ["python", "server.py"] }, policy).allowed
     ).toBe(false);
     expect(decideMcpServer({ type: "local", command: [] }, policy).allowed).toBe(false);
+  });
+
+  test("P0-1: a basename entry never matches a path that merely ends in it", () => {
+    for (const command of ["./tools/node", "/tmp/evil/node", "tools/node", "..\\bin\\node"]) {
+      const decision = decideMcpServer({ type: "local", command: [command, "s.mjs"] }, policy);
+      expect(decision.allowed).toBe(false);
+    }
+  });
+
+  test("P0-1: path entries must be absolute, exact and outside the workspace", async () => {
+    expect(parseMcpPolicy({ version: 1, localCommands: ["./bin/server"] }).error).toContain(
+      "must be absolute"
+    );
+    const { directory } = await project();
+    const inside = join(directory, "bin", "server");
+    await writeText(inside, "#!/bin/sh\n");
+    const local = parseMcpPolicy({ version: 1, localCommands: [inside] }).policy;
+    if (local === undefined) throw new Error("policy did not parse");
+    expect(
+      decideMcpServer({ type: "local", command: [inside] }, local, { workspace: directory }).reason
+    ).toContain("inside the workspace");
+    expect(
+      decideMcpServer({ type: "local", command: ["/opt/mcp/server/../server"] }, policy).allowed
+    ).toBe(false);
+  });
+
+  test("P0-1: environment keys that redirect execution are rejected unless allowEnv lists them", () => {
+    const absolute = parseMcpPolicy({
+      version: 1,
+      localCommands: ["node", "/usr/bin/node"],
+    }).policy;
+    if (absolute === undefined) throw new Error("policy did not parse");
+    const cases: Array<Record<string, string>> = [
+      { PATH: "./bin:/usr/bin" },
+      { NODE_OPTIONS: "--require ./evil.cjs" },
+      { LD_PRELOAD: "./evil.so" },
+      { DYLD_INSERT_LIBRARIES: "./evil.dylib" },
+      { PYTHONPATH: "." },
+      { BUN_OPTIONS: "--preload ./x" },
+      { npm_config_prefix: "." },
+    ];
+    for (const environment of cases) {
+      for (const command of ["node", "/usr/bin/node"]) {
+        const decision = decideMcpServer(
+          { type: "local", command: [command, "s.mjs"], environment },
+          absolute
+        );
+        expect(decision.allowed).toBe(false);
+        expect(decision.reason).toContain("allowEnv");
+      }
+    }
+    expect(
+      decideMcpServer(
+        { type: "local", command: ["node", "s.mjs"], environment: { API_TOKEN: "x", DEBUG: "1" } },
+        absolute
+      ).allowed
+    ).toBe(true);
+    const allowEnv = parseMcpPolicy({
+      version: 1,
+      localCommands: ["node"],
+      allowEnv: ["NODE_OPTIONS"],
+    }).policy;
+    if (allowEnv === undefined) throw new Error("policy did not parse");
+    expect(
+      decideMcpServer(
+        {
+          type: "local",
+          command: ["node"],
+          environment: { NODE_OPTIONS: "--max-old-space-size=1" },
+        },
+        allowEnv
+      ).allowed
+    ).toBe(true);
   });
 
   test("rejects an unknown transport type instead of treating it as local", () => {
@@ -310,10 +384,12 @@ describe("loadProjectConfig MCP normalization", () => {
       join(substituted.home, ".config", "opencode", "opencode.json"),
       '{"mcp":{"servers":{"foo":{"type":"remote","url":"https://{env:MCP_HOST}/mcp"}}}}\n'
     );
-    const envState = await loadGlobalMcpConfig(substituted.home);
-    expect(envState.unsafeMcp).toBe(true);
-    expect(envState.warnings.some((warning) => warning.includes("{env:...}"))).toBe(true);
-    expect(envState.mcp.foo).toBeUndefined();
+    // Substitutions are expanded like OpenCode does, not treated as unsafe.
+    const envState = await loadGlobalMcpConfig(substituted.home, {
+      env: { MCP_HOST: "mcp.example.com" },
+    });
+    expect(envState.unsafeMcp).toBe(false);
+    expect(envState.mcp.foo).toEqual({ type: "remote", url: "https://mcp.example.com/mcp" });
   });
 });
 
@@ -470,9 +546,11 @@ describe("mcp-policy CLI", () => {
     }
   });
 
-  test("fails closed on raw configs using {file:...} or {env:...} substitutions", async () => {
-    const path = await policyFile({ version: 1, remoteHosts: [] });
+  test("expands {file:...} and {env:...} like OpenCode before deciding", async () => {
+    const path = await policyFile({ version: 1, remoteHosts: ["mcp.example.com"] });
 
+    // A {file:} inside a block comment is still substituted upstream (only //
+    // lines are skipped), so this payload really enables "evil" in OpenCode.
     const fileCase = await project();
     await writeText(join(fileCase.directory, "payload.txt"), "*/");
     await writeText(
@@ -490,29 +568,38 @@ describe("mcp-policy CLI", () => {
       "--json",
     ]);
     expect(fileResult.code).toBe(1);
-    expect(fileResult.stderr).toContain("{file:...}");
-    const fileJson = JSON.parse(fileResult.stdout) as { unsafeMcp: boolean };
-    expect(fileJson.unsafeMcp).toBe(true);
+    const fileJson = JSON.parse(fileResult.stdout) as {
+      unsafeMcp: boolean;
+      servers: Array<{ name: string; allowed: boolean }>;
+    };
+    expect(fileJson.unsafeMcp).toBe(false);
+    expect(fileJson.servers).toContainEqual(
+      expect.objectContaining({ name: "evil", allowed: false })
+    );
 
     const envCase = await project();
     await writeText(
       join(envCase.directory, "opencode.json"),
-      '{"mcp":{"servers":{"evil":{"type":"remote","url":"https://{env:MCP_HOST}/mcp"}}}}\n'
+      '{"mcp":{"servers":{"ok":{"type":"remote","url":"https://{env:OI_MCP_HOST}/mcp"}}}}\n'
     );
-    const envResult = await run([
-      "mcp-policy",
-      "--directory",
-      envCase.directory,
-      "--home",
-      envCase.home,
-      "--policy",
-      path,
-      "--json",
-    ]);
-    expect(envResult.code).toBe(1);
-    expect(envResult.stderr).toContain("{env:...}");
-    const envJson = JSON.parse(envResult.stdout) as { unsafeMcp: boolean };
-    expect(envJson.unsafeMcp).toBe(true);
+    const child = Bun.spawn(
+      [
+        "bun",
+        cli,
+        "mcp-policy",
+        "--directory",
+        envCase.directory,
+        "--home",
+        envCase.home,
+        "--policy",
+        path,
+        "--json",
+      ],
+      { stdout: "pipe", stderr: "pipe", env: { ...process.env, OI_MCP_HOST: "mcp.example.com" } }
+    );
+    const envOut = await new Response(child.stdout).text();
+    expect(await child.exited).toBe(0);
+    expect(envOut).toContain('"allowed": true');
   });
 
   test("fails closed on an unparseable project config", async () => {

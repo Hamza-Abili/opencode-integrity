@@ -7,6 +7,8 @@ export interface PluginAsset {
   readonly version?: string;
   readonly contentHash?: string;
   readonly packageHash?: string;
+  /** Hash of the OpenCode cache install's package-lock.json (dependency closure + npm integrity). */
+  readonly dependencyLockHash?: string;
   readonly files?: number;
   readonly bytes?: number;
   readonly capabilities?: readonly string[];
@@ -38,6 +40,12 @@ export interface SkillAsset {
   readonly bytes: number;
   readonly truncated?: boolean;
   readonly suspicious?: readonly string[];
+  /** Other paths that define a skill with the same id (OpenCode loads only one). */
+  readonly duplicates?: readonly string[];
+  /** Frontmatter `name` values of the definitions (V1 keys skills by name). */
+  readonly names?: readonly string[];
+  /** Synthetic entry: the skill root scan hit its directory budget. */
+  readonly scanIncomplete?: boolean;
 }
 
 export interface Assets {
@@ -66,8 +74,12 @@ export interface DriftEntry {
   readonly message: string;
 }
 
+export type LockStatus = "ok" | "missing" | "invalid" | "tampered";
+
 export interface AuditResult {
   readonly locked: boolean;
+  /** Why the result is unlocked: missing file, invalid JSON/schema, or changed on disk. */
+  readonly lockStatus?: LockStatus;
   readonly ok: boolean;
   readonly drift: readonly DriftEntry[];
   readonly warnings: readonly string[];
@@ -81,6 +93,8 @@ export interface Options {
   readonly include: readonly AssetKind[];
   readonly ignore: readonly string[];
   readonly includeGlobal: boolean;
+  /** enforce only: run without a valid lockfile instead of failing closed. */
+  readonly allowUnlocked: boolean;
   readonly mcpPolicy?: string;
   readonly trace?: string;
 }
@@ -99,5 +113,9 @@ export interface AdapterEnvironment {
 }
 
 export function emptyAssets(): Assets {
-  return { plugins: {}, mcp: {}, skills: {} };
+  return {
+    plugins: Object.create(null),
+    mcp: Object.create(null),
+    skills: Object.create(null),
+  };
 }

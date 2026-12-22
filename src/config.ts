@@ -1,7 +1,16 @@
+import { existsSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mcpServerDisabled } from "./mcp-policy.ts";
-import { isDirectory, isInside, pathExists, readJsoncConfigFile, realPath } from "./util.ts";
+import {
+  isDirectory,
+  isInside,
+  pathExists,
+  readJsoncConfigFile,
+  realPath,
+  type SubstitutionContext,
+} from "./util.ts";
 
 export interface PluginRef {
   readonly target: string;
@@ -14,11 +23,13 @@ export interface PluginRef {
 export interface McpConfigState {
   readonly mcp: Record<string, unknown>;
   readonly warnings: readonly string[];
-  /** Existing MCP config was unreadable or contains an own `__proto__` key. */
+  /** Existing MCP config was unreadable or contains an own `__proto__` key. Substitutions are expanded, not unsafe. */
   readonly unsafeMcp: boolean;
 }
 
 export interface ProjectConfig extends McpConfigState {
+  /** Nearest ancestor with `.git` (the repository), or the directory itself. */
+  readonly scopeRoot: string;
   readonly files: readonly string[];
   readonly plugins: readonly PluginRef[];
 }
@@ -83,13 +94,49 @@ function pluginRef(value: unknown): PluginRef | undefined {
   return undefined;
 }
 
-function configPaths(directory: string): string[] {
+function configFilesIn(directory: string): string[] {
   return [
     join(directory, "opencode.json"),
     join(directory, "opencode.jsonc"),
     join(directory, ".opencode", "opencode.json"),
     join(directory, ".opencode", "opencode.jsonc"),
   ];
+}
+
+/** The repository root (nearest ancestor containing `.git`), else the directory itself. */
+export function projectScopeRoot(directory: string): string {
+  let current = resolve(directory);
+  for (;;) {
+    if (existsSync(join(current, ".git"))) return current;
+    const parent = dirname(current);
+    if (parent === current) return resolve(directory);
+    current = parent;
+  }
+}
+
+/**
+ * OpenCode walks up from the session directory to the filesystem root and
+ * merges config/skills found on the way (outermost first, closest wins).
+ * Directories from the scope root down to `directory` are the project; the
+ * rest are outside it.
+ */
+export function ancestorDirectories(directory: string): {
+  project: string[];
+  outside: string[];
+} {
+  const root = projectScopeRoot(directory);
+  const project: string[] = [];
+  const outside: string[] = [];
+  let current = resolve(directory);
+  let inProject = true;
+  for (;;) {
+    (inProject ? project : outside).push(current);
+    if (current === root) inProject = false;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return { project: project.reverse(), outside: outside.reverse() };
 }
 
 /** V1/V2 treat `mcp.servers` and `mcp.timeout` as containers unless the value is a server config. */
@@ -155,30 +202,24 @@ function mcpFromConfig(data: Record<string, unknown>): ExtractedMcp {
   return { mcp: mergeMcpMaps(legacy, native), problems };
 }
 
-/** Global MCP servers and safety warnings; callers merge maps explicitly. */
-export async function loadGlobalMcpConfig(home: string): Promise<McpConfigState> {
+async function loadMcpFiles(
+  paths: readonly string[],
+  context: SubstitutionContext
+): Promise<McpConfigState & { files: string[] }> {
   const mcp: Record<string, unknown> = {};
   const warnings: string[] = [];
+  const files: string[] = [];
   let unsafeMcp = false;
-  for (const path of [
-    join(home, ".config", "opencode", "opencode.json"),
-    join(home, ".config", "opencode", "opencode.jsonc"),
-  ]) {
+  for (const path of paths) {
     if (!(await pathExists(path))) continue;
-    const file = await readJsoncConfigFile(path);
+    const file = await readJsoncConfigFile(path, context);
     const data = file.data;
     if (!isObject(data)) {
       warnings.push(`${path}: unreadable or invalid JSONC`);
       unsafeMcp = true;
       continue;
     }
-    if (file.hasSubstitutions) {
-      warnings.push(
-        `${path}: config uses {file:...} or {env:...} substitutions; MCP policy fails closed`
-      );
-      unsafeMcp = true;
-      continue;
-    }
+    files.push(path);
     const extracted = mcpFromConfig(data);
     if (extracted.problems.length > 0) {
       unsafeMcp = true;
@@ -186,25 +227,55 @@ export async function loadGlobalMcpConfig(home: string): Promise<McpConfigState>
     }
     for (const [name, value] of Object.entries(extracted.mcp)) setOwn(mcp, name, value);
   }
+  return { mcp, warnings, unsafeMcp, files };
+}
+
+/** Global MCP servers and safety warnings; callers merge maps explicitly. */
+export async function loadGlobalMcpConfig(
+  home: string,
+  context: SubstitutionContext = {}
+): Promise<McpConfigState> {
+  const { mcp, warnings, unsafeMcp } = await loadMcpFiles(
+    [
+      join(home, ".config", "opencode", "opencode.json"),
+      join(home, ".config", "opencode", "opencode.jsonc"),
+    ],
+    { home, ...context }
+  );
   return { mcp, warnings, unsafeMcp };
 }
 
-/** Global MCP servers, only used when `includeGlobal` is enabled. */
-export async function loadGlobalMcp(home: string): Promise<Record<string, unknown>> {
-  return (await loadGlobalMcpConfig(home)).mcp;
+/** MCP servers from config files in directories above the project scope root. */
+export async function loadOutsideMcpConfig(
+  directory: string,
+  context: SubstitutionContext = {}
+): Promise<McpConfigState> {
+  const { mcp, warnings, unsafeMcp } = await loadMcpFiles(
+    ancestorDirectories(directory).outside.flatMap(configFilesIn),
+    context
+  );
+  return { mcp, warnings, unsafeMcp };
 }
 
-/** Read the project-scoped OpenCode configuration. Global config is intentionally excluded. */
-export async function loadProjectConfig(directory: string): Promise<ProjectConfig> {
+/**
+ * Read the project-scoped OpenCode configuration: config files from the
+ * repository root down to `directory` (closest wins), substitutions expanded
+ * like OpenCode. Global and above-repository config are loaded separately.
+ */
+export async function loadProjectConfig(
+  directory: string,
+  context: SubstitutionContext = {}
+): Promise<ProjectConfig> {
   const files: string[] = [];
   const plugins: PluginRef[] = [];
   const mcp: Record<string, unknown> = {};
   const warnings: string[] = [];
   let unsafeMcp = false;
+  const { project } = ancestorDirectories(directory);
 
-  for (const path of configPaths(directory)) {
+  for (const path of project.flatMap(configFilesIn)) {
     if (!(await pathExists(path))) continue;
-    const file = await readJsoncConfigFile(path);
+    const file = await readJsoncConfigFile(path, context);
     const data = file.data;
     if (!isObject(data)) {
       warnings.push(`${path}: unreadable or invalid JSONC`);
@@ -220,13 +291,6 @@ export async function loadProjectConfig(directory: string): Promise<ProjectConfi
       const ref = pluginRef(value);
       if (ref !== undefined) plugins.push({ ...ref, configDir: dirname(path) });
     }
-    if (file.hasSubstitutions) {
-      warnings.push(
-        `${path}: config uses {file:...} or {env:...} substitutions; MCP policy fails closed`
-      );
-      unsafeMcp = true;
-      continue;
-    }
     const extracted = mcpFromConfig(data);
     if (extracted.problems.length > 0) {
       unsafeMcp = true;
@@ -236,9 +300,9 @@ export async function loadProjectConfig(directory: string): Promise<ProjectConfi
   }
 
   // V2 loads direct plugin files/directories under .opencode/plugins.
-  const pluginDirectory = join(directory, ".opencode", "plugins");
-  if (await isDirectory(pluginDirectory)) {
-    const { readdir } = await import("node:fs/promises");
+  for (const base of project) {
+    const pluginDirectory = join(base, ".opencode", "plugins");
+    if (!(await isDirectory(pluginDirectory))) continue;
     for (const entry of await readdir(pluginDirectory, { withFileTypes: true })) {
       if (entry.isDirectory())
         plugins.push({
@@ -254,7 +318,14 @@ export async function loadProjectConfig(directory: string): Promise<ProjectConfi
     }
   }
 
-  return { files, plugins: dedupe(plugins), mcp, warnings, unsafeMcp };
+  return {
+    scopeRoot: projectScopeRoot(directory),
+    files,
+    plugins: dedupe(plugins),
+    mcp,
+    warnings,
+    unsafeMcp,
+  };
 }
 
 /** Absolute path for a local plugin, or undefined for a package target. */

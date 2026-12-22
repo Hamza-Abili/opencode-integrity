@@ -17,7 +17,7 @@ dependencies, OpenCode V1 and V2.
 audit  → see plugins, MCP tools and skills with capabilities and hashes
 lock   → write opencode.lock.json (commit it)
 check  → fail CI when anything drifts
-runtime→ warn or deny changed MCP tools and skills during a session
+runtime→ warn, or quarantine changed MCP tools and skills before the model sees them
 ```
 
 ## Why: tool poisoning, rug pulls and skill drift
@@ -29,8 +29,9 @@ runs in the OpenCode server with the agent's privileges. OpenCode policies
 (`plugin.use`, `mcp.use`, `skill.use`) only match names; they do not verify
 content.
 
-Existing MCP scanners are on-demand CLIs, and the strongest pinning tool
-(`mcp-pin`) is a stdio proxy for other clients. This is the OpenCode-native
+Existing MCP scanners are on-demand CLIs (snyk-agent-scan, formerly
+mcp-scan, sends component data to its cloud API), and pinning tools such as
+`mcp-pin` are stdio proxies outside OpenCode. This is the OpenCode-native
 layer: it sees what OpenCode actually loaded, including remote MCP servers and
 Code Mode, and covers plugins and skills too.
 
@@ -62,7 +63,8 @@ adapter requires 1.19.5 or newer.
 ```
 
 V1 can hash project plugins, MCP configuration and skills, and in `enforce`
-mode it blocks changed MCP configuration and skills. The V1 API does not expose
+mode it blocks changed MCP configuration and skills (and fails closed without a
+valid lockfile). The V1 API does not expose
 live MCP tool descriptors, so tool-level drift is V2-only.
 
 ## Quick start
@@ -71,8 +73,9 @@ live MCP tool descriptors, so tool-level drift is V2-only.
 # 1. See what is loaded, without a lockfile
 npx @hamzaabili/opencode-integrity audit
 
-# 2. Inside OpenCode, capture the live MCP tool definitions
+# 2. Inside OpenCode (mode "warn"), capture the live MCP tool definitions
 /integrity lock
+#    then switch the plugin to "enforce"
 
 # 3. Commit the lockfile
 git add opencode.lock.json
@@ -91,10 +94,50 @@ change.
 
 | Asset | Fields |
 | --- | --- |
-| Plugin | package.json, every package file (capped at 5000 files / 50 MiB), version, source, detected capabilities |
-| MCP server | transport, command, URL, cwd, environment/header **names** and redacted values, codemode |
+| Plugin | package.json and the files under the plugin's package root, including `dist` and hidden files (capped at 5000 files / 50 MiB), version, source, detected capabilities; for V2 cache installs also the install's `package-lock.json` (dependency closure with npm integrity) |
+| MCP server | transport, command, URL, cwd, environment/header **names** and redacted values, codemode — after `{env:}`/`{file:}` substitution, like OpenCode |
 | MCP tool | name, description, input/output schema, annotations, suspicious-instruction scan |
-| Skill | full `SKILL.md` content, size, suspicious-instruction scan |
+| Skill | full file bytes (`SKILL.md` or a root-level `*.md`) plus a hash of the whole skill directory, path, size, suspicious-instruction scan; keyed by directory/file name (OpenCode V2's skill id), with the frontmatter `name` recorded as the V1 alias |
+
+Plugin limits: hoisted dependency files outside the plugin root are not
+walked (V2 cache installs pin them through `package-lock.json` integrity;
+project `node_modules` installs do not); a plugin is hashed after OpenCode
+imported it, so a malicious plugin could restore its files after loading
+(review plugin diffs, do not rely on the hash alone); a plugin above the cap
+reports a permanent "hash incomplete" drift.
+
+## Scope
+
+The project scope is the repository (nearest ancestor with `.git`, else the
+session directory). Like OpenCode 2.6, skills are discovered in
+`.opencode/skills`, `.opencode/skill`, `.claude/skills` and `.agents/skills`
+in every directory from the session directory up to the repository root, and
+project config is read from each of those directories (closest wins).
+Within a skill root the scan is the union of both engines' rules (checked
+against OpenCode 2.6.6 and 1.19.5): directory symlinks are followed (with a
+cycle guard), any `*.md` directly in the root is a skill (V2), a directory
+with `SKILL.md` is a skill, and the scan keeps descending below it, into
+`node_modules`/`venv`, without a depth cap, and into dot directories under
+`.claude`/`.agents` (V1). A file only one engine loads is still locked, so the
+union can report drift for a file your engine ignores, but it never misses one.
+The walk visits at most 20,000 directories per skill root. Past that limit
+the scan is incomplete and is reported as high-severity drift
+(`skill-scan:<root>`, field `truncated`) that relocking cannot clear: `check`
+exits 1, V1 `enforce` denies every skill call, and V2 denies Code Mode (V2's
+skill quarantine works on OpenCode's own list and is unaffected). V1 loads
+skills from `node_modules` and `venv` even below another skill (verified on
+1.19.5), so those trees are walked too; a skill that vendors large
+dependency trees costs scan time and can reach the limit.
+V1 calls a skill by its frontmatter `name`; the V1 adapter matches a call
+against both the id and every recorded `name`, so `helper/SKILL.md` with
+`name: deploy` cannot shadow a locked `deploy`. Exotic YAML for `name`
+(block scalars, anchors) is not parsed. `skills.paths`/`skills.urls` from
+config are not scanned.
+OpenCode also loads assets from outside the project: `~/.claude/skills`,
+`~/.agents/skills`, `~/.config/opencode/skills`, global/managed config and
+config or skills in directories **above** the repository. Those are reported
+as "outside the project scope and not verified" and are neither locked nor
+removed unless `includeGlobal: true` (which makes the lock machine-specific).
 
 Secret-looking environment values and headers (`TOKEN`, `KEY`, `SECRET`,
 `PASSWORD`, `AUTHORIZATION`, `COOKIE`, `CREDENTIAL`) are replaced with
@@ -106,13 +149,39 @@ names still change the hash.
 | Mode | Behavior |
 | --- | --- |
 | `warn` (default) | Inject a drift report into the session and log it; nothing is blocked. |
-| `enforce` | Disable MCP servers whose configuration changed, remove changed skills, and deny changed MCP tools and skills before execution. |
+| `enforce` | Disable project MCP servers whose configuration is new or changed, **quarantine** MCP tools whose descriptor is new or changed (removed from the tool list before the model sees the description), remove new or changed project skills, deny calls to them, and deny Code Mode `execute` while any of that drift exists. |
+
+In `enforce`:
+
+- **No valid lockfile fails closed.** A missing, unreadable or wrong-schema
+  lockfile disables project MCP servers, quarantines their tools, removes
+  project skills and denies Code Mode until you lock. Set
+  `allowUnlocked: true` to opt out. Create the first lock in `warn` mode
+  (servers must be connected for `/integrity lock` to capture tool
+  descriptors), then switch to `enforce`.
+- **The lock is a startup snapshot.** Deleting or rewriting
+  `opencode.lock.json` during a session does not relax enforcement: a change
+  that did not come from `/integrity lock` marks the lock as tampered and the
+  session fails closed until restart.
+- **The lockfile and `mcpPolicy` are protected from file tools.** Through the
+  V2 permission hook, `write`/`edit`/`patch` (including deletes) on those paths
+  are denied in `enforce` and forced to `ask` in `warn`. Shell commands cannot
+  be gated by this hook; the tamper check catches them, and
+  [opencode-sandbox](https://github.com/Hamza-Abili/opencode-sandbox) can mount
+  the lockfile read-only. You can also point `lockfile` outside the workspace
+  from trusted global config.
+- `/integrity lock` asks for permission, rewrites the lock from what OpenCode
+  loaded (including quarantined descriptors, which it observed before removing
+  them) and reloads the tool, skill and MCP registries, so reviewed assets come
+  back without a restart. If an MCP server that was disabled at startup does
+  not reconnect, restart OpenCode.
 
 `enforce` is fail-closed for **asset drift**, not a sandbox. A plugin that is
 already loaded cannot be unloaded by a plugin hook; review plugin changes with
-the lock diff and restart OpenCode. MCP and skill transforms are applied at
-startup, so after `/integrity lock` in an existing session, reload to re-enable
-previously quarantined assets.
+the lock diff and restart OpenCode. A server can still change behavior without
+changing its descriptor. Quarantine relies on OpenCode's tool and skill
+transforms; on a build whose tool editor has no `remove`, changed tools are
+only denied at call time.
 
 ## Trusted MCP policy (V2, optional)
 
@@ -124,6 +193,7 @@ first place. Point `mcpPolicy` at a JSON file **outside the workspace**:
   "version": 1,
   "remoteHosts": ["mcp.example.com", "*.example.net"],
   "localCommands": ["node", "/opt/mcp/server"],
+  "allowEnv": [],
   "allowHttp": false
 }
 ```
@@ -157,16 +227,34 @@ first place. Point `mcpPolicy` at a JSON file **outside the workspace**:
 - An own `__proto__` key anywhere under `mcp` changes prototypes in OpenCode's
   JSONC parser and cannot be interpreted faithfully here, so it fails closed:
   `mcp-policy` blocks all servers and exits `1`, and the V2 runtime policy
-  removes all enabled servers in `enforce` mode. Config files using OpenCode
-  `{file:...}` or `{env:...}` substitutions are likewise rejected because this
-  tool parses raw JSONC without applying them. Unreadable or invalid project or
-  global MCP configs fail closed the same way. Server maps are built with own
+  removes all enabled servers in `enforce` mode. At runtime the decision uses
+  the configuration exactly as OpenCode resolved it (substitutions applied,
+  global/parent config merged). The CLI applies `{env:...}` and `{file:...}`
+  substitutions the same way OpenCode does (env first; files relative to the
+  config file, trimmed and JSON-escaped; `{file:}` skipped on `//` lines).
+  `{env:}` is expanded with the environment the CLI runs in, so a CI `check`
+  can hash a different value than a developer's OpenCode; keep values that
+  differ per machine out of hashed MCP fields, or lock in the same environment.
+  Unreadable or invalid project or global MCP configs fail closed. Server maps are built with own
   data properties so names such as `constructor` are not dropped.
 - Hostnames must be bare DNS names (no IPv6 literal) and local command entries
   cannot contain whitespace; such entries fail closed.
-- `localCommands` allows an exact command path (entries containing `/`) or a
-  basename such as `node`. If omitted, local servers are unrestricted; `[]`
-  denies every local server.
+- `localCommands`: a bare entry such as `node` matches only a bare command
+  (no `/` or `\`) that OpenCode resolves through `PATH`; it never matches
+  `./tools/node` or `/tmp/evil/node`. A path entry must be absolute and match
+  the command exactly, also after resolving symlinks, and an allowed path that
+  resolves inside the workspace is rejected. Relative command paths are always
+  rejected, and so is a path entry that cannot be resolved (missing file or
+  dangling symlink). If omitted, local servers are unrestricted; `[]` denies
+  every local server.
+- Environment keys that change what code runs (`PATH`, `LD_*`, `DYLD_*`,
+  `NODE_OPTIONS`, `NODE_PATH`, `BUN_*`, `NPM_CONFIG_*`, `UV_*`, `PYTHONPATH`,
+  `PYTHONSTARTUP`, `PERL5LIB`, `RUBYOPT`, `BASH_ENV`, `JAVA_TOOL_OPTIONS`,
+  `HOME`, `GIT_SSH*`, `GCONV_PATH`, `LUA_PATH`/`LUA_INIT`, `ELECTRON_RUN_AS_NODE`,
+  `YARN_*`, `PNPM_*`, `PIP_*`, `CARGO_*`, …) make a local server fail the
+  policy unless the key is listed in `allowEnv`. The list is a denylist and
+  cannot be exhaustive: tools read many more variables. Treat `allowEnv` and
+  any local server environment as code review surface.
 - `allowHttp` defaults to `false`, so remote servers must use HTTPS.
 - In `enforce` mode a missing, unreadable or invalid policy (or unsafe MCP
   configuration) removes every enabled MCP server before connection. In `warn`
@@ -182,8 +270,10 @@ first place. Point `mcpPolicy` at a JSON file **outside the workspace**:
 - V1 has no MCP transform hook: with `mcpPolicy` set it logs that the policy is
   not enforced there. Use `mcp-policy` in CI for a V1 project.
 - This is a transport gate, not a sandbox. It does not inspect server behavior,
-  redirects or OAuth flows, and a basename entry such as `node` covers every
-  script that interpreter can run. Prefer absolute paths for local commands.
+  redirects or OAuth flows. An allowed interpreter (`node`, `python`) still
+  runs whatever script the project passes it, `cwd` is not restricted, and a
+  bare entry trusts the `PATH` OpenCode was started with. Prefer absolute
+  paths to dedicated server binaries.
 - A policy-blocked server is removed before OpenCode connects. The runtime
   integrity audit can then report it as removed from the lockfile; the two
   checks are independent by design. In `enforce` mode that removed entry can
@@ -235,9 +325,10 @@ npx @hamzaabili/opencode-integrity mcp-policy --policy /etc/opencode/opencode-in
 | `mode` | `"warn"` | `warn` or `enforce`. |
 | `include` | `["plugins","mcp","skills"]` | Asset classes to inspect. |
 | `ignore` | `[]` | Asset ids or globs to ignore, e.g. `mcp:local-dev`, `skill:experimental-*`. |
-| `includeGlobal` | `false` | Include global MCP config and, at runtime, global plugins/skills. Project-scoped assets are the default so a committed lock stays portable. |
+| `includeGlobal` | `false` | Also lock and enforce assets outside the project scope (global, home and above-repository config/skills, global plugins). Project scope is the default so a committed lock stays portable. |
+| `allowUnlocked` | `false` | `enforce` only: run without a valid lockfile instead of failing closed. |
 | `mcpPolicy` | unset | Trusted MCP transport policy file outside the workspace. Applied in V2 before servers connect; disabled by default. |
-| `trace` | unset | Reserved for redacted diagnostics. |
+| `trace` | unset | Reserved; currently unused. |
 
 ## Capabilities and suspicious content
 
@@ -251,15 +342,21 @@ offline; a clean scan does not make a plugin safe.
 
 ## Differences from other tools
 
-| | opencode-integrity | mcp-pin | mcp-scan / Cisco | Socket/npm audit |
+| | opencode-integrity | mcp-pin | snyk-agent-scan (formerly mcp-scan) | Socket/npm audit |
 | --- | --- | --- | --- | --- |
-| OpenCode-native runtime | yes | no (proxy) | no (on-demand) | no |
-| MCP tool descriptor pinning | yes | yes (stdio only) | scan only | no |
+| OpenCode-native runtime | yes | no (stdio proxy) | no (on-demand scan) | no |
+| MCP tool descriptor pinning | yes | yes (stdio only) | detection-focused; keeps scan state | no |
 | Remote MCP | yes | no | yes | no |
-| Plugins and skills | yes | no | no | packages only |
-| Runtime deny/quarantine | yes | proxy block | no | no |
-| Policy/SARIF output | yes | no | partial | no |
-| Zero runtime deps | yes | yes | varies | varies |
+| Skills | yes (hash lock) | no | yes (content analysis) | no |
+| OpenCode plugins | yes (content hash) | no | no | packages only |
+| Runtime quarantine | yes (V2, before exposure) | proxy block | no | no |
+| Prompt-injection detection | heuristics only | no | yes (cloud API) | no |
+| Offline, no account | yes | yes | no (Snyk token, API) | varies |
+| Policy/SARIF output | yes | no | JSON / CI exit codes | varies |
+
+Other "lockfile for MCP" tools exist (for example mcp-lock); most pin MCP
+descriptors outside the agent. This table reflects their public READMEs at
+the time of writing; check them for current features.
 
 ## Security model
 

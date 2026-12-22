@@ -1,14 +1,15 @@
 import { mcpConfigAsset, pluginAsset, scanSkills } from "./assets.ts";
 import {
   loadGlobalMcpConfig,
+  loadOutsideMcpConfig,
   loadProjectConfig,
   localPluginTarget,
   mergeMcpMaps,
   pluginAssetKey,
 } from "./config.ts";
-import { audit, formatDrift, severityCounts } from "./lockfile.ts";
+import { formatDrift, severityCounts } from "./lockfile.ts";
 import type { AssetKind, Assets, AuditResult, DriftEntry, Lockfile, Options } from "./types.ts";
-import { ignored, realPath } from "./util.ts";
+import { ignored, nullRecord, own, realPath } from "./util.ts";
 
 export interface StaticAudit {
   readonly assets: Assets;
@@ -19,9 +20,9 @@ export interface StaticAudit {
 
 export function filterAssets(assets: Assets, include: readonly AssetKind[]): Assets {
   return {
-    plugins: include.includes("plugins") ? assets.plugins : {},
-    mcp: include.includes("mcp") ? assets.mcp : {},
-    skills: include.includes("skills") ? assets.skills : {},
+    plugins: include.includes("plugins") ? assets.plugins : nullRecord(),
+    mcp: include.includes("mcp") ? assets.mcp : nullRecord(),
+    skills: include.includes("skills") ? assets.skills : nullRecord(),
   };
 }
 
@@ -30,21 +31,23 @@ export async function collectStaticAssets(
   home: string,
   options?: Pick<Options, "include" | "includeGlobal">
 ): Promise<StaticAudit> {
-  const config = await loadProjectConfig(directory);
+  const config = await loadProjectConfig(directory, { home });
   const warnings = [...config.warnings];
-  const plugins: Record<string, Assets["plugins"][string]> = {};
+  const includeGlobal = options?.includeGlobal === true;
+  const plugins = nullRecord<Assets["plugins"][string]>();
   for (const ref of config.plugins) {
     const id = pluginAssetKey(ref, directory);
-    const result = await pluginAsset(id, ref, directory, home);
+    const result = await pluginAsset(id, ref, directory, home, includeGlobal);
     if (result.asset !== undefined) plugins[id] = result.asset;
     if (result.warning !== undefined) warnings.push(result.warning);
   }
-  const mcp: Record<string, Assets["mcp"][string]> = {};
+  const mcp = nullRecord<Assets["mcp"][string]>();
   let mcpConfig = config.mcp;
-  if (options?.includeGlobal === true) {
+  if (includeGlobal) {
     const globalConfig = await loadGlobalMcpConfig(home);
-    warnings.push(...globalConfig.warnings);
-    mcpConfig = mergeMcpMaps(globalConfig.mcp, config.mcp);
+    const outsideConfig = await loadOutsideMcpConfig(directory, { home });
+    warnings.push(...globalConfig.warnings, ...outsideConfig.warnings);
+    mcpConfig = mergeMcpMaps(globalConfig.mcp, outsideConfig.mcp, config.mcp);
   }
   for (const [name, value] of Object.entries(mcpConfig)) {
     const asset = mcpConfigAsset(name, value);
@@ -59,8 +62,11 @@ export async function collectStaticAssets(
     policyTargets.set(id, real === target ? [target] : [target, real]);
   }
   const include = options?.include ?? ["plugins", "mcp", "skills"];
+  const skills = include.includes("skills")
+    ? await scanSkills(directory, warnings, { includeGlobal, home })
+    : nullRecord<Assets["skills"][string]>();
   return {
-    assets: filterAssets({ plugins, mcp, skills: await scanSkills(directory) }, include),
+    assets: filterAssets({ plugins, mcp, skills }, include),
     warnings,
     files: config.files,
     policyTargets,
@@ -74,9 +80,9 @@ export async function collectStaticAssets(
  */
 export function mergeRuntimeTools(current: Assets, previous?: Lockfile): Assets {
   if (previous === undefined) return current;
-  const mcp: Record<string, Assets["mcp"][string]> = {};
+  const mcp = nullRecord<Assets["mcp"][string]>();
   for (const [name, asset] of Object.entries(current.mcp)) {
-    const old = previous.assets.mcp[name];
+    const old = own(previous.assets.mcp, name);
     mcp[name] =
       old !== undefined && old.configHash === asset.configHash && old.tools !== undefined
         ? { ...asset, tools: old.tools, toolsSource: old.toolsSource ?? "runtime" }
@@ -96,18 +102,16 @@ export function filterIgnored(
   });
 }
 
-export function buildAudit(
-  current: Assets,
-  previous: Lockfile | undefined,
-  warnings: readonly string[]
-): AuditResult {
-  return audit(previous?.assets, current, warnings);
-}
-
 export function describeAudit(result: AuditResult, verbose = false): string {
   const lines: string[] = [];
   if (!result.locked) {
-    lines.push("No lockfile found. This is an audit only.");
+    lines.push(
+      result.lockStatus === "invalid"
+        ? "Lockfile is invalid (unreadable JSON or wrong schema)."
+        : result.lockStatus === "tampered"
+          ? "Lockfile changed on disk outside /integrity lock; it is not trusted this session."
+          : "No lockfile found. This is an audit only."
+    );
   } else if (result.ok) {
     lines.push("Integrity OK: no drift from opencode.lock.json.");
   } else {

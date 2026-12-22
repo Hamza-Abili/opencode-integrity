@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.3.0
+
+Security fixes from an internal audit. Behavior changes; relock after
+upgrading (skill ids, sorting and config substitution affect hashes).
+
+- **MCP policy command/env bypass (P0).** A bare `localCommands` entry such as
+  `node` no longer matches `./tools/node` or `/tmp/evil/node`; relative command
+  paths are rejected; path entries must be absolute, exact after symlink
+  resolution and outside the workspace. Environment keys that redirect
+  execution (`PATH`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `BUN_*`, `PYTHONPATH`,
+  …) fail the policy unless listed in the new `allowEnv`.
+- **`enforce` fails closed without a trusted lockfile (P0).** Missing,
+  invalid or tampered locks disable project MCP servers, quarantine their
+  tools, remove project skills and deny Code Mode (V2), or block project MCP
+  servers and skills (V1). New `allowUnlocked` option opts out. The V2
+  adapter keeps a startup snapshot; deleting or rewriting the file mid-session
+  fails closed instead of unlocking. File-tool edits to the lockfile and
+  `mcpPolicy` are denied in `enforce` and asked in `warn`.
+- **Real quarantine (P0).** New or changed MCP tool descriptors are removed
+  from the tool list via `ctx.tool.transform` before the model sees them;
+  new/changed project skills via `ctx.skill.transform`, re-registered after
+  OpenCode 2.6's late skill discovery (previously filesystem skills were never
+  removed on 2.6). `/integrity lock` pins quarantined descriptors after review
+  and reloads the registries.
+- **Discovery parity (P1).** Skills from `.opencode/skills`, `.opencode/skill`,
+  `.claude/skills`, `.agents/skills` from the session directory up to the
+  repository root; project config from each of those directories. Skills are
+  keyed by directory name like OpenCode; duplicate ids are high drift.
+- **Skill file discovery.** The scan follows directory symlinks (cycle
+  guard), treats root-level `*.md` files as skills (V2), and also covers what
+  V1 loads (nested `SKILL.md`, `node_modules`, no depth cap, dot directories
+  under `.claude`/`.agents`). Rules checked against OpenCode 2.6.6 and 1.19.5.
+- **Bounded skill scan fails closed.** The walk is capped at 20,000
+  directories per root; an exhausted scan is reported as high drift
+  (`skill-scan:<root>`, never written to the lock), so `check` exits 1 and V1
+  `enforce` denies every skill call instead of trusting a partial scan.
+- **V1 skill aliases.** The frontmatter `name` is recorded per skill and V1
+  calls match by id or name, so a new `helper/SKILL.md` with `name: deploy`
+  is blocked instead of allowed.
+- **Consistent skill hashes.** V2 hashes the skill file bytes like the CLI (it
+  used OpenCode's parsed body, so a CLI lock quarantined every skill on V2); a
+  file that no longer contains the loaded body never matches. Root-level
+  `*.md` skills hash the file only.
+- **Scope (P1).** Global, home and above-repository skills and MCP servers are
+  reported as unverified and no longer removed/disabled unless
+  `includeGlobal`. Fail-closed enforcement without a lockfile also leaves
+  global MCP servers and their tools alone.
+- **Substitutions (P1).** `{env:}`/`{file:}` are applied like OpenCode instead
+  of failing the MCP policy closed; the V2 runtime hashes and decides on
+  OpenCode's resolved config, so lock and startup hashes match.
+- **Prototype-safe maps (P1/P2).** Asset maps are null-prototype and lookups
+  use own properties (`__proto__`, `constructor` names).
+- **`ignore` (P1)** now applies to V1 enforcement and V2 setup transforms.
+- **Plugins (P1).** Package plugins resolve from OpenCode's cache install
+  directory; the install's `package-lock.json` is hashed as the dependency
+  closure. Load-before-hash and hoisted-dependency limits are documented.
+- **Performance (P2).** Built-in tool calls skip inspection; guarded calls use
+  a short-lived cached audit. Directory hashing keeps digests, not contents.
+- **Correctness (P2).** Tool-to-server attribution prefers the tool namespace
+  and the longest prefix; own tools are never attributed; locale-independent
+  sorting; relocking keeps reviewed tool hashes for a server that reports no
+  tools; injected reports strip control/bidi characters and are capped.
+- **Policy hardening.** An allowlisted command path that cannot be resolved
+  (dangling symlink) is denied; `GCONV_PATH`, `LUA_*`, `ELECTRON_RUN_AS_NODE`,
+  `YARN_*`, `PNPM_*`, `PIP_*`, `CARGO_*` and similar keys join the
+  (non-exhaustive) environment denylist. Lockfile/policy edit protection also
+  matches paths relative to the worktree root. Re-registered transforms are
+  added before the old registration is disposed.
+- **Release (P2).** The release workflow fails when `NPM_TOKEN` is missing
+  (before creating the GitHub release) and publishes with npm provenance.
+- README comparison table updated (snyk-agent-scan, formerly mcp-scan);
+  `scripts/` is no longer shipped in the npm package.
+
 ## 0.2.0
 
 - Add an optional trusted MCP transport policy for V2. Set `mcpPolicy` to a

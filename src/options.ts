@@ -54,6 +54,7 @@ export function parseOptions(raw: unknown, directory: string, home = homedir()):
     include: include.length > 0 ? include : DEFAULTS.include,
     ignore: stringArray(input.ignore),
     includeGlobal: input.includeGlobal === true,
+    allowUnlocked: input.allowUnlocked === true,
     mcpPolicy,
     trace,
   };
